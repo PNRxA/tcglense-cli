@@ -2805,6 +2805,7 @@ name = "tcglense-cli"
 version = "0.2.9"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "comfy-table",
  "crossterm",

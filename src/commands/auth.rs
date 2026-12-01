@@ -1,12 +1,12 @@
 //! Authentication + account commands: login/logout/register, API-key management,
 //! currency, and username.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Deserialize;
 
 use super::Ctx;
-use crate::config::{Auth, Config};
+use crate::config::{Auth, Config, oauth_access_label, oauth_scope_can_write};
 use crate::models::{ApiKeyList, CreatedApiKey, User, UsernameAvailability};
 use crate::output::apikeys_table;
 
@@ -17,6 +17,15 @@ pub struct LoginArgs {
     /// Print the sign-in URL instead of opening a browser (for headless / SSH use).
     #[arg(long)]
     pub no_browser: bool,
+    /// Sign in with OAuth instead: a scoped, revocable credential listed under
+    /// "Connected apps" on your profile. It works wherever an API key does, but not
+    /// for session-only commands (API-key management). The server must have OAuth
+    /// enabled.
+    #[arg(long)]
+    pub oauth: bool,
+    /// With --oauth, request read-only access (the default asks to read and modify).
+    #[arg(long, requires = "oauth")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -135,25 +144,24 @@ struct MeResponse {
 
 /// Sign in through the browser: open the site's sign-in page (so the password is
 /// entered on the website, never in the terminal) and capture the result on a
-/// loopback listener. See [`crate::weblogin`] for the OAuth loopback + PKCE flow.
+/// loopback listener. See [`crate::weblogin`] for the loopback + PKCE flow;
+/// `--oauth` takes the OAuth 2.1 path instead ([`login_oauth`]).
 pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
+    if args.oauth {
+        return login_oauth(ctx, &args).await;
+    }
+    let previous = ctx.client.current_auth().await;
     let flow = crate::weblogin::BrowserLogin::bind().await?;
     let label = crate::weblogin::client_label();
     let url = flow.authorize_url(ctx.client.base_url(), &label)?;
-
-    if args.no_browser {
-        println!("To sign in, open this URL in your browser:\n\n  {url}\n");
-    } else {
-        println!("Opening your browser to sign in.");
-        println!("If it doesn't open automatically, visit:\n\n  {url}\n");
-        if let Err(e) = crate::weblogin::open_browser(&url) {
-            eprintln!("(couldn't open a browser automatically: {e})");
-        }
-    }
-    println!("Waiting for you to authorize the sign-in in your browser…");
+    present_sign_in_url(ctx, &url, args.no_browser);
 
     let code = flow.wait_for_code().await?;
-    let user = ctx.client.cli_token_exchange(&code, &flow.verifier).await?;
+    let user = ctx
+        .client
+        .cli_token_exchange(&code, &flow.pkce.verifier)
+        .await?;
+    revoke_replaced_oauth(ctx, previous).await;
 
     if ctx.printer.json {
         ctx.printer.json(&user)?;
@@ -163,9 +171,172 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
     Ok(())
 }
 
+/// `tcglense login --oauth`: discover the authorization server, register this CLI
+/// as a public client, send the browser to the consent page, and exchange the
+/// PKCE-protected code for a scoped, refreshable grant (see [`crate::oauth`]).
+async fn login_oauth(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
+    use crate::{oauth, weblogin};
+
+    let base = ctx.client.base_url().to_string();
+    let http = ctx.client.http();
+    let meta = oauth::discover(http, &base).await?;
+
+    let loopback = weblogin::Loopback::bind().await?;
+    let pkce = weblogin::Pkce::new();
+    let state = weblogin::random_secret();
+    let redirect_uri = loopback.redirect_uri();
+    let requested = if args.read_only {
+        oauth::SCOPE_READ
+    } else {
+        oauth::SCOPE_READ_WRITE
+    };
+    let resource = oauth::resource_url(&base);
+
+    // A fresh client per login; one that never completes a grant is pruned
+    // server-side after 24 h. Loopback redirects match on any port, so the
+    // registration names none.
+    let client_id = oauth::register(
+        http,
+        &meta,
+        &weblogin::client_label(),
+        &weblogin::Loopback::portless_redirect_uri(),
+    )
+    .await?;
+    let url = oauth::authorize_url(
+        &meta,
+        &oauth::AuthorizeRequest {
+            client_id: &client_id,
+            redirect_uri: &redirect_uri,
+            scope: requested,
+            state: &state,
+            code_challenge: &pkce.challenge_s256(),
+            resource: &resource,
+        },
+    )?;
+    present_sign_in_url(ctx, &url, args.no_browser);
+
+    let code = loopback
+        .wait_for_code(&weblogin::CallbackCheck {
+            state,
+            issuer: Some(meta.issuer.clone()),
+        })
+        .await?;
+    let tokens = oauth::exchange_code(
+        http,
+        &meta.token_endpoint,
+        &client_id,
+        &code,
+        &redirect_uri,
+        &pkce.verifier,
+        &resource,
+    )
+    .await
+    .map_err(|e| anyhow!("could not complete the OAuth sign-in: {e}"))?;
+    let auth = oauth::auth_from_tokens(
+        tokens,
+        &client_id,
+        requested,
+        &meta.token_endpoint,
+        meta.revocation_endpoint(),
+        oauth::now_unix(),
+    )?;
+    let granted = match &auth {
+        Auth::OAuth { scope, .. } => scope.clone(),
+        _ => requested.to_string(),
+    };
+
+    let previous = ctx.client.current_auth().await;
+    ctx.client.store_auth(Some(auth)).await?;
+    // Replace, don't pile up: the grant this login supersedes is revoked once the
+    // new one is safely stored (so a denied or failed login leaves it working).
+    revoke_replaced_oauth(ctx, previous).await;
+
+    let user = ctx
+        .client
+        .get_json::<MeResponse>("/api/auth/me", &[])
+        .await
+        .map(|m| m.user)
+        .ok();
+    let access = oauth_access_label(&granted);
+    let narrowed = !oauth_scope_can_write(&granted) && oauth_scope_can_write(requested);
+    if ctx.printer.json {
+        ctx.printer.json(&serde_json::json!({
+            "credential": format!("OAuth, {access}"),
+            "scope": granted,
+            "user": user,
+        }))?;
+    } else {
+        match &user {
+            Some(u) => println!(
+                "\nLogged in as {} (id {}) with OAuth, {access}.",
+                u.email, u.id
+            ),
+            None => println!("\nLogged in with OAuth, {access}."),
+        }
+        if narrowed {
+            println!(
+                "Read-only access was granted, so commands that change data will be refused; \
+                 run `tcglense login --oauth` again to grant write access."
+            );
+        }
+        println!(
+            "This sign-in is listed under Connected apps on your profile, where it can be \
+             revoked. Commands that need a full session (API-key management) still need \
+             `tcglense login`."
+        );
+    }
+    Ok(())
+}
+
+/// Print the sign-in URL and open the browser unless `--no-browser`. Under
+/// `--json` the prompts go to stderr, so stdout stays one JSON document.
+fn present_sign_in_url(ctx: &Ctx, url: &str, no_browser: bool) {
+    let say = |msg: &str| {
+        if ctx.printer.json {
+            eprintln!("{msg}");
+        } else {
+            println!("{msg}");
+        }
+    };
+    if no_browser {
+        say(&format!(
+            "To sign in, open this URL in your browser:\n\n  {url}\n"
+        ));
+    } else {
+        say("Opening your browser to sign in.");
+        say(&format!(
+            "If it doesn't open automatically, visit:\n\n  {url}\n"
+        ));
+        if let Err(e) = crate::weblogin::open_browser(url) {
+            eprintln!("(couldn't open a browser automatically: {e})");
+        }
+    }
+    say("Waiting for you to authorize the sign-in in your browser…");
+}
+
+/// Best-effort revocation of an OAuth grant that a fresh login just replaced.
+async fn revoke_replaced_oauth(ctx: &Ctx, previous: Option<Auth>) {
+    if let Some(prev @ Auth::OAuth { .. }) = previous
+        && let Err(e) = ctx.client.revoke_oauth(&prev).await
+    {
+        eprintln!(
+            "warning: could not revoke the previous OAuth sign-in ({e:#}); remove it under \
+             Connected apps on your profile page if it is still listed"
+        );
+    }
+}
+
 pub async fn logout(ctx: &Ctx) -> Result<()> {
-    ctx.client.logout().await?;
-    ctx.printer.note("Logged out.");
+    let was_oauth = matches!(ctx.client.current_auth().await, Some(Auth::OAuth { .. }));
+    let note = match ctx.client.logout().await? {
+        Some(warning) => {
+            eprintln!("warning: {warning}");
+            "Logged out (the local credential was cleared)."
+        }
+        None if was_oauth => "Logged out (the OAuth grant was revoked).",
+        None => "Logged out.",
+    };
+    ctx.printer.note(note);
     Ok(())
 }
 

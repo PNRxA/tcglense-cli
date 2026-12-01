@@ -90,7 +90,12 @@ pub fn config(ctx: &Ctx, args: ConfigArgs) -> Result<()> {
         ConfigCommand::Show => {
             let cfg = Config::load(&ctx.config_path)?;
             if ctx.printer.json {
-                ctx.printer.json(&cfg)?;
+                // Never print a stored secret: tokens are redacted.
+                let shown = Config {
+                    base_url: cfg.base_url.clone(),
+                    auth: cfg.auth.as_ref().map(|a| a.redacted()),
+                };
+                ctx.printer.json(&shown)?;
             } else {
                 println!(
                     "base_url   : {}",

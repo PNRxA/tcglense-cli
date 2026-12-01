@@ -43,9 +43,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     // -- authentication & account --
-    /// Sign in through your web browser; stores a refreshable session.
+    /// Sign in through your web browser; stores a refreshable session (or, with
+    /// `--oauth`, a scoped and revocable OAuth grant).
     Login(auth::LoginArgs),
-    /// Clear the stored credential (and revoke the session server-side).
+    /// Clear the stored credential (and revoke the session or OAuth grant
+    /// server-side).
     Logout,
     /// Start email-first registration (emails a completion link, or returns the
     /// completion token in the no-email dev posture).

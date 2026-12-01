@@ -91,11 +91,12 @@ interactive terminal (never when output is piped or redirected). Silence it with
 
 ## Authentication
 
-The CLI supports **both** auth models the API offers:
+The CLI supports every credential the API offers:
 
 | Model | How | Notes |
 |-------|-----|-------|
 | **Web session** (browser sign-in) | `tcglense login` | Opens your browser to the TCGLense sign-in page — the password is entered on the website, never in the terminal — and captures the result on a temporary `127.0.0.1` loopback listener (the OAuth 2.0 native-app flow, RFC 8252, with PKCE). Stores a short-lived access token **and** the opaque refresh token; the CLI silently refreshes on expiry. This is the full-access credential (it can manage API keys). |
+| **OAuth** (delegated, browser sign-in) | `tcglense login --oauth` | The standard OAuth 2.1 flow (discovery, dynamic client registration, PKCE S256) against the server's authorization server. You approve the CLI on the site's consent page, optionally as read-only, and it gets a scoped, revocable grant that is listed under **Connected apps** on your profile. Works on every route an API key works on; a read-only grant gets `403` on writes, and session-only commands (`api-keys …`) refuse it. Refreshes itself (tokens rotate on every refresh). |
 | **API key** (`tcgl_…`) | `tcglense auth key tcgl_…` | Programmatic, per-user; scoped `read` or `read_write`. A read-only key gets `403` on writes. Mint one with `tcglense api-keys create`. Best for headless/CI where no browser is available. |
 
 Credentials are stored in `~/.config/tcglense/config.json` (mode `0600`; override
@@ -106,6 +107,8 @@ stored state, pass `--api-key tcgl_…`, `--token <bearer>`, or the matching
 ```sh
 tcglense login                                     # opens the browser to sign in
 tcglense login --no-browser                        # print the URL instead (headless / SSH)
+tcglense login --oauth                             # OAuth: a scoped, revocable grant (read + modify)
+tcglense login --oauth --read-only                 # OAuth, read-only access
 tcglense whoami                                    # GET /api/auth/me
 tcglense api-keys create "my laptop" --scope read_write --use-key
 tcglense status                                    # show base URL + credential
@@ -118,6 +121,38 @@ point it at the web origin that serves the SPA and proxies `/api` (e.g.
 `tcglense config url http://localhost:5173`), not the bare API port. On a headless
 box, use `--no-browser` and open the printed URL on another device, or authenticate
 with an API key instead.
+
+### OAuth sign-in (`--oauth`)
+
+`tcglense login --oauth` signs the CLI in as a **connected app** instead of as you:
+
+- **Prefer it** when you want a credential you can limit and take back: you choose
+  read-only or read-and-modify on the consent page (`--read-only` asks for read-only up
+  front; the page can also narrow a read-and-modify request), the grant shows up under
+  *Connected apps* on your profile, and revoking it there signs the CLI out without
+  touching your other sessions. `tcglense status` reports it as `OAuth, read-only` or
+  `OAuth, read and modify`.
+- **Don't use it** for commands that need a full session — managing API keys
+  (`tcglense api-keys …`) and other account-level routes refuse delegated credentials
+  with a `403`; use plain `tcglense login` for those.
+- **The server must have OAuth enabled** (it is opt-in for self-hosters:
+  `OAUTH_ENABLED=true`, and older servers lack it). Otherwise the CLI says
+  *OAuth is not enabled on this server* and you should use plain `tcglense login`.
+  The CLI's base URL must be the server's public origin (its OAuth issuer), and it
+  refuses OAuth endpoints on any other origin.
+- `--no-browser` and `--json` work as for the session login (under `--json`, the
+  prompts go to stderr and stdout carries `{credential, scope, user}` — never a token).
+- Access tokens last an hour and refresh themselves; refresh tokens rotate on every
+  use, and the rotated pair is saved (atomically) before the request is retried, so
+  several `tcglense` processes sharing one config are safe. If the grant has been
+  revoked, commands fail with a message telling you to run `tcglense login --oauth`
+  again — the stored credential is not silently cleared.
+- `tcglense logout` revokes the grant on the server (it disappears from *Connected
+  apps*) and then clears it locally. If the server can't be reached, the local
+  credential is still cleared and a warning says the grant may remain — remove it
+  from your profile page. Logging in again (with or without `--oauth`) revokes the
+  previous OAuth grant once the new credential is stored, so repeated logins don't
+  pile up connected apps.
 
 ## One-shot commands
 

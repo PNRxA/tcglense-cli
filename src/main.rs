@@ -5,6 +5,7 @@ mod client;
 mod commands;
 mod config;
 mod models;
+mod oauth;
 mod output;
 mod tui;
 mod update;
