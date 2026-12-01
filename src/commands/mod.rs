@@ -33,6 +33,14 @@ pub struct Ctx {
 pub fn build_ctx(cli: &Cli) -> Result<Ctx> {
     let config_path = Config::resolve_path(cli.config.clone())?;
     let config = Config::load(&config_path)?;
+    if let Some(kind) = config.unrecognised_auth_kind() {
+        eprintln!(
+            "warning: the credential stored in {} is of a kind this version of tcglense \
+             doesn't understand (`{kind}`, from a newer release), so you are treated as signed \
+             out. Update with `tcglense update`, or sign in again to replace it.",
+            config_path.display()
+        );
+    }
 
     let base_url = cli
         .url

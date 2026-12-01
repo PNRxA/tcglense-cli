@@ -5,7 +5,10 @@ mod client;
 mod commands;
 mod config;
 mod models;
+mod oauth;
 mod output;
+#[cfg(test)]
+mod test_support;
 mod tui;
 mod update;
 mod weblogin;

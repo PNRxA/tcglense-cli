@@ -90,7 +90,26 @@ pub fn config(ctx: &Ctx, args: ConfigArgs) -> Result<()> {
         ConfigCommand::Show => {
             let cfg = Config::load(&ctx.config_path)?;
             if ctx.printer.json {
-                ctx.printer.json(&cfg)?;
+                // Never print a stored secret: tokens are redacted, and the
+                // credential says so (`"redacted": true`) so a script can't mistake
+                // a placeholder for a usable value.
+                let auth = match (&cfg.auth, cfg.unrecognised_auth_kind()) {
+                    (Some(a), _) => {
+                        let mut v = serde_json::to_value(a.redacted())?;
+                        v["redacted"] = serde_json::Value::Bool(true);
+                        Some(v)
+                    }
+                    (None, Some(kind)) => Some(serde_json::json!({
+                        "kind": kind,
+                        "unrecognised": true,
+                        "redacted": true,
+                    })),
+                    (None, None) => None,
+                };
+                ctx.printer.json(&serde_json::json!({
+                    "base_url": cfg.base_url,
+                    "auth": auth,
+                }))?;
             } else {
                 println!(
                     "base_url   : {}",
@@ -109,11 +128,12 @@ pub fn config(ctx: &Ctx, args: ConfigArgs) -> Result<()> {
             }
         }
         ConfigCommand::Url { url } => {
-            let mut cfg = Config::load(&ctx.config_path)?;
-            cfg.base_url = Some(url.trim_end_matches('/').to_string());
-            cfg.save(&ctx.config_path)?;
-            ctx.printer
-                .note(format!("Base URL set to {}.", cfg.base_url.unwrap()));
+            let url = url.trim_end_matches('/').to_string();
+            Config::update(&ctx.config_path, |cfg| {
+                cfg.base_url = Some(url.clone());
+                true
+            })?;
+            ctx.printer.note(format!("Base URL set to {url}."));
         }
         ConfigCommand::Path => {
             println!("{}", ctx.config_path.display());

@@ -571,6 +571,9 @@ impl App {
 
     async fn load_account(&mut self) -> Result<()> {
         let mut lines = vec![format!("Base URL : {}", self.base_url)];
+        if let Some(auth) = self.client.current_auth().await {
+            lines.push(format!("Auth     : {}", auth.describe()));
+        }
         if self.authed {
             match self
                 .client
