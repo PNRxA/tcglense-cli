@@ -17,15 +17,55 @@ pub struct LoginArgs {
     /// Print the sign-in URL instead of opening a browser (for headless / SSH use).
     #[arg(long)]
     pub no_browser: bool,
-    /// Sign in with OAuth instead: a scoped, revocable credential listed under
-    /// "Connected apps" on your profile. It works wherever an API key does, but not
-    /// for session-only commands (API-key management). The server must have OAuth
-    /// enabled.
-    #[arg(long)]
+    /// Require an OAuth sign-in (the default flow): fail if the server doesn't
+    /// offer OAuth instead of falling back to a full-session sign-in.
+    #[arg(long, conflicts_with = "session")]
     pub oauth: bool,
-    /// With --oauth, request read-only access (the default asks to read and modify).
-    #[arg(long, requires = "oauth")]
+    /// Sign in with a full session instead of OAuth: needed for the session-only
+    /// commands (`api-keys …`).
+    #[arg(long)]
+    pub session: bool,
+    /// Request read-only OAuth access (the default asks to read and modify). Never
+    /// falls back to a full session.
+    #[arg(long, conflicts_with = "session")]
     pub read_only: bool,
+}
+
+/// Which sign-in `tcglense login` runs.
+#[derive(Debug)]
+pub enum LoginRoute {
+    OAuth(Box<crate::oauth::Metadata>),
+    /// The site-session sign-in; `fallback` when it was chosen because the server
+    /// offers no OAuth (the user is told so).
+    Session {
+        fallback: bool,
+    },
+}
+
+/// The login decision, given the flags and (unless `--session`) the discovery
+/// result. OAuth is the default; only a server that *doesn't offer* OAuth (not
+/// one that is unreachable or failing) falls back to the session sign-in — and
+/// never when OAuth was asked for explicitly (`--oauth`) or `--read-only` was (a
+/// full session can't honour it, and would grant more than was asked).
+pub fn route_login(
+    args: &LoginArgs,
+    discovery: Option<Result<crate::oauth::Metadata, crate::oauth::DiscoveryError>>,
+) -> Result<LoginRoute> {
+    use crate::oauth::DiscoveryError;
+    if args.session {
+        return Ok(LoginRoute::Session { fallback: false });
+    }
+    match discovery {
+        None => bail!("internal error: OAuth discovery was not run"),
+        Some(Ok(meta)) => Ok(LoginRoute::OAuth(Box::new(meta))),
+        Some(Err(DiscoveryError::NotEnabled(_))) if !args.oauth && !args.read_only => {
+            Ok(LoginRoute::Session { fallback: true })
+        }
+        Some(Err(e @ DiscoveryError::NotEnabled(_))) if args.read_only && !args.oauth => Err(
+            anyhow!("{e} (--read-only needs OAuth: a full session can't be limited to reading)"),
+        ),
+        Some(Err(e)) => Err(e.into()),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -142,14 +182,41 @@ struct MeResponse {
 
 // -- handlers ---------------------------------------------------------------
 
-/// Sign in through the browser: open the site's sign-in page (so the password is
-/// entered on the website, never in the terminal) and capture the result on a
-/// loopback listener. See [`crate::weblogin`] for the loopback + PKCE flow;
-/// `--oauth` takes the OAuth 2.1 path instead ([`login_oauth`]).
+/// Sign in through the browser. By default with OAuth ([`login_oauth`]), falling
+/// back to the site-session sign-in ([`login_session`]) on a server that offers
+/// no OAuth; see [`route_login`].
 pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
-    if args.oauth {
-        return login_oauth(ctx, &args).await;
+    if !args.session && !ctx.client.persists().await {
+        // An OAuth grant obtained now could be neither kept nor revoked later.
+        bail!(
+            "`tcglense login` stores the new sign-in in the config file, but an API key or \
+             token is set for this invocation (--api-key / --token, or TCGLENSE_API_KEY / \
+             TCGLENSE_TOKEN); unset it and run `tcglense login` again"
+        );
     }
+    let discovery = if args.session {
+        None
+    } else {
+        Some(crate::oauth::discover(ctx.client.oauth_http(), ctx.client.base_url()).await)
+    };
+    match route_login(&args, discovery)? {
+        LoginRoute::OAuth(meta) => login_oauth(ctx, &args, *meta).await,
+        LoginRoute::Session { fallback } => {
+            if fallback {
+                eprintln!(
+                    "This server doesn't offer OAuth sign-in; using the full-session sign-in instead."
+                );
+            }
+            login_session(ctx, &args).await
+        }
+    }
+}
+
+/// The site-session sign-in (`--session`, or the fallback): open the site's
+/// sign-in page (so the password is entered on the website, never in the
+/// terminal) and capture the result on a loopback listener. See
+/// [`crate::weblogin`] for the loopback + PKCE flow.
+async fn login_session(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     let previous = ctx.client.current_auth().await;
     let flow = crate::weblogin::BrowserLogin::bind().await?;
     let label = crate::weblogin::client_label();
@@ -171,15 +238,14 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> Result<()> {
     Ok(())
 }
 
-/// `tcglense login --oauth`: discover the authorization server, register this CLI
-/// as a public client, send the browser to the consent page, and exchange the
+/// The OAuth sign-in: with the discovered metadata, register this CLI as a
+/// public client, send the browser to the consent page, and exchange the
 /// PKCE-protected code for a scoped, refreshable grant (see [`crate::oauth`]).
-async fn login_oauth(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
+async fn login_oauth(ctx: &Ctx, args: &LoginArgs, meta: crate::oauth::Metadata) -> Result<()> {
     use crate::{oauth, weblogin};
 
     let base = ctx.client.base_url().to_string();
-    let http = ctx.client.http();
-    let meta = oauth::discover(http, &base).await?;
+    let http = ctx.client.oauth_http();
 
     let loopback = weblogin::Loopback::bind().await?;
     let pkce = weblogin::Pkce::new();
@@ -246,7 +312,11 @@ async fn login_oauth(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     };
 
     let previous = ctx.client.current_auth().await;
-    ctx.client.store_auth(Some(auth)).await?;
+    if let Err(e) = ctx.client.store_auth(Some(auth.clone())).await {
+        // A grant that can't be stored could never be used or revoked: end it now.
+        let _ = ctx.client.revoke_oauth(&auth).await;
+        return Err(e.context("could not save the OAuth sign-in (the new grant was revoked)"));
+    }
     // Replace, don't pile up: the grant this login supersedes is revoked once the
     // new one is safely stored (so a denied or failed login leaves it working).
     revoke_replaced_oauth(ctx, previous).await;
@@ -260,11 +330,14 @@ async fn login_oauth(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
     let access = oauth_access_label(&granted);
     let narrowed = !oauth_scope_can_write(&granted) && oauth_scope_can_write(requested);
     if ctx.printer.json {
-        ctx.printer.json(&serde_json::json!({
-            "credential": format!("OAuth, {access}"),
-            "scope": granted,
-            "user": user,
-        }))?;
+        // The session login's shape (the `User`), plus what kind of sign-in it is.
+        let mut out = match &user {
+            Some(u) => serde_json::to_value(u)?,
+            None => serde_json::json!({}),
+        };
+        out["credential"] = serde_json::Value::String(format!("OAuth, {access}"));
+        out["scope"] = serde_json::Value::String(granted.clone());
+        ctx.printer.json(&out)?;
     } else {
         match &user {
             Some(u) => println!(
@@ -276,16 +349,36 @@ async fn login_oauth(ctx: &Ctx, args: &LoginArgs) -> Result<()> {
         if narrowed {
             println!(
                 "Read-only access was granted, so commands that change data will be refused; \
-                 run `tcglense login --oauth` again to grant write access."
+                 run `tcglense login` again to grant write access."
             );
         }
         println!(
             "This sign-in is listed under Connected apps on your profile, where it can be \
-             revoked. Commands that need a full session (API-key management) still need \
-             `tcglense login`."
+             revoked. Commands that need a full session (API-key management) need \
+             `tcglense login --session`."
         );
     }
+    note_if_not_default_server(ctx, &base);
     Ok(())
+}
+
+/// An OAuth sign-in belongs to the server it was made against. If that isn't the
+/// server later commands go to by default (`login` ran with `--url` /
+/// `TCGLENSE_URL`), say so: those commands won't present it.
+fn note_if_not_default_server(ctx: &Ctx, base: &str) {
+    let Ok(cfg) = Config::load(&ctx.config_path) else {
+        return;
+    };
+    let default = cfg
+        .base_url
+        .unwrap_or_else(|| crate::config::DEFAULT_BASE_URL.to_string());
+    let here = crate::oauth::origin_of(base);
+    if here.is_some() && here != crate::oauth::origin_of(&default) {
+        eprintln!(
+            "Note: this sign-in belongs to {base}, but commands without --url go to {default}, \
+             where it is not used. Run `tcglense config url {base}` to make {base} the default."
+        );
+    }
 }
 
 /// Print the sign-in URL and open the browser unless `--no-browser`. Under
@@ -403,12 +496,17 @@ pub async fn whoami(ctx: &Ctx) -> Result<()> {
 
 pub async fn status(ctx: &Ctx) -> Result<()> {
     let auth = ctx.client.current_auth().await;
+    let elsewhere = ctx.client.oauth_bound_elsewhere().await;
+    let describe = |a: &Auth| match &elsewhere {
+        Some(origin) => format!("{} — belongs to {origin}, not used here", a.describe()),
+        None => a.describe(),
+    };
     if ctx.printer.json {
         let v = serde_json::json!({
             "base_url": ctx.client.base_url(),
             "config_path": ctx.config_path.display().to_string(),
-            "authenticated": auth.is_some(),
-            "credential": auth.as_ref().map(|a| a.describe()),
+            "authenticated": auth.is_some() && elsewhere.is_none(),
+            "credential": auth.as_ref().map(describe),
         });
         ctx.printer.json(&v)?;
         return Ok(());
@@ -416,7 +514,7 @@ pub async fn status(ctx: &Ctx) -> Result<()> {
     println!("Base URL   : {}", ctx.client.base_url());
     println!("Config     : {}", ctx.config_path.display());
     match auth {
-        Some(a) => println!("Credential : {}", a.describe()),
+        Some(a) => println!("Credential : {}", describe(&a)),
         None => println!("Credential : (none — run `tcglense login`)"),
     }
     Ok(())
@@ -427,7 +525,10 @@ pub async fn store_key(ctx: &Ctx, args: AuthArgs) -> Result<()> {
     if !key.starts_with("tcgl_") {
         bail!("an API key must start with `tcgl_`");
     }
+    let previous = ctx.client.current_auth().await;
     ctx.client.set_api_key(key, scope).await?;
+    // Like a login, replacing an OAuth sign-in ends its grant.
+    revoke_replaced_oauth(ctx, previous).await;
     // Verify it works and report the account.
     match ctx.client.get_json::<MeResponse>("/api/auth/me", &[]).await {
         Ok(me) => {
@@ -575,4 +676,90 @@ pub fn reload_config(ctx: &Ctx) -> Result<Config> {
 #[allow(dead_code)]
 pub async fn is_session(ctx: &Ctx) -> bool {
     matches!(ctx.client.current_auth().await, Some(Auth::Session { .. }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use crate::oauth::{DiscoveryError, Metadata};
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> Result<LoginArgs, clap::Error> {
+        let cli = Cli::try_parse_from(std::iter::once("tcglense").chain(args.iter().copied()))?;
+        match cli.command {
+            Some(Command::Login(a)) => Ok(a),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn meta() -> Metadata {
+        Metadata {
+            issuer: "https://t.example".into(),
+            authorization_endpoint: "https://t.example/oauth/authorize".into(),
+            token_endpoint: "https://t.example/api/oauth/token".into(),
+            registration_endpoint: Some("https://t.example/api/oauth/register".into()),
+            revocation_endpoint: Some("https://t.example/api/oauth/revoke".into()),
+            code_challenge_methods_supported: vec!["S256".into()],
+        }
+    }
+
+    fn not_enabled() -> Option<Result<Metadata, DiscoveryError>> {
+        Some(Err(DiscoveryError::NotEnabled(
+            crate::oauth::oauth_disabled("is missing"),
+        )))
+    }
+
+    #[test]
+    fn login_flags_conflict_where_they_must() {
+        assert!(parse(&["login", "--session", "--oauth"]).is_err());
+        assert!(parse(&["login", "--session", "--read-only"]).is_err());
+        for ok in [
+            &["login"][..],
+            &["login", "--oauth"],
+            &["login", "--read-only"],
+            &["login", "--oauth", "--read-only"],
+            &["login", "--session", "--no-browser"],
+        ] {
+            parse(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn oauth_is_the_default_and_falls_back_only_when_not_offered() {
+        let plain = parse(&["login"]).unwrap();
+        assert!(matches!(
+            route_login(&plain, Some(Ok(meta()))).unwrap(),
+            LoginRoute::OAuth(_)
+        ));
+        assert!(matches!(
+            route_login(&plain, not_enabled()).unwrap(),
+            LoginRoute::Session { fallback: true }
+        ));
+        // `--session` never discovers.
+        let session = parse(&["login", "--session"]).unwrap();
+        assert!(matches!(
+            route_login(&session, None).unwrap(),
+            LoginRoute::Session { fallback: false }
+        ));
+        // OAuth required, or read-only asked for: no fallback.
+        for flags in [&["login", "--oauth"][..], &["login", "--read-only"]] {
+            let args = parse(flags).unwrap();
+            let err = route_login(&args, not_enabled()).unwrap_err().to_string();
+            assert!(err.contains("OAuth is not enabled"), "{flags:?}: {err}");
+            assert!(matches!(
+                route_login(&args, Some(Ok(meta()))).unwrap(),
+                LoginRoute::OAuth(_)
+            ));
+        }
+        // An unreachable or failing server is an error, never a fallback.
+        for flags in [&["login"][..], &["login", "--oauth"]] {
+            let args = parse(flags).unwrap();
+            let failed = Some(Err(DiscoveryError::Failed(anyhow!(
+                "OAuth discovery at x failed (502)"
+            ))));
+            let err = route_login(&args, failed).unwrap_err().to_string();
+            assert!(err.contains("502"), "{err}");
+        }
+    }
 }

@@ -12,9 +12,9 @@
 //! Two flows share this module's [`Loopback`] listener, [`Pkce`] secrets and
 //! callback handling:
 //!
-//! - the site's own sign-in (`tcglense login`, [`BrowserLogin`]): the SPA's
+//! - the site's own sign-in (`tcglense login --session`, [`BrowserLogin`]): the SPA's
 //!   `/cli-login` page, a hex `SHA-256(verifier)` challenge, and a session result;
-//! - OAuth 2.1 (`tcglense login --oauth`, [`crate::oauth`]): the discovered
+//! - OAuth 2.1 (`tcglense login`, the default, [`crate::oauth`]): the discovered
 //!   `authorization_endpoint`, an S256 (`BASE64URL-NOPAD(SHA-256)`) challenge, and
 //!   a callback that must also carry the expected issuer (`iss`, RFC 9207) and may
 //!   carry `error` / `error_description`.
@@ -147,7 +147,7 @@ impl Pkce {
     }
 }
 
-/// One in-progress site sign-in (`tcglense login`): the loopback listener plus
+/// One in-progress site sign-in (`tcglense login --session`): the loopback listener plus
 /// the PKCE + CSRF secrets that bind the eventual code exchange to this exact CLI
 /// invocation.
 pub struct BrowserLogin {
@@ -282,17 +282,27 @@ fn judge_callback(target: &str, check: &CallbackCheck) -> Verdict {
 
     if let Some(err) = error {
         let err = sanitize(&err);
-        let message = if err == "access_denied" {
-            "sign-in was declined in the browser (access_denied)".to_string()
+        // Only a denial is the user cancelling; any other error is a failure the
+        // browser tab must not describe as "cancelled".
+        let (page, message) = if err == "access_denied" {
+            (
+                PAGE_DENIED,
+                "sign-in was declined in the browser (access_denied)".to_string(),
+            )
         } else {
-            match error_description.as_deref().map(sanitize) {
-                Some(d) if !d.is_empty() => format!("the server refused the sign-in: {err}: {d}"),
-                _ => format!("the server refused the sign-in ({err})"),
-            }
+            (
+                PAGE_ERROR,
+                match error_description.as_deref().map(sanitize) {
+                    Some(d) if !d.is_empty() => {
+                        format!("the server refused the sign-in: {err}: {d}")
+                    }
+                    _ => format!("the server refused the sign-in ({err})"),
+                },
+            )
         };
         return Verdict {
             status: 400,
-            page: PAGE_DENIED,
+            page,
             outcome: Some(Err(anyhow!(message))),
         };
     }
@@ -507,12 +517,14 @@ mod tests {
             "/callback?error=access_denied&error_description=nope&state=s1&iss=https%3A%2F%2Fx",
             &check(Some("https://x")),
         );
+        assert_eq!(v.page, PAGE_DENIED);
         let err = v.outcome.unwrap().unwrap_err().to_string();
         assert!(err.contains("declined"), "{err}");
         let v = judge_callback(
             "/callback?error=invalid_scope&error_description=bad%1b%5B31mscope&state=s1&iss=https%3A%2F%2Fx",
             &check(Some("https://x")),
         );
+        assert_eq!(v.page, PAGE_ERROR, "a server error is not a cancellation");
         let err = v.outcome.unwrap().unwrap_err().to_string();
         assert!(err.contains("invalid_scope: bad[31mscope"), "{err}");
         assert!(!err.contains('\u{1b}'));

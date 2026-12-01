@@ -6,6 +6,10 @@
 //! proactively, shortly before `expires_at`) — persists any rotated tokens back to
 //! the config file *before* replaying the request, and maps the API's
 //! `{ "error": string }` bodies to friendly errors.
+//!
+//! An OAuth credential is bound to the origin that issued it: it is presented
+//! (and refreshed) only when the base URL is on that origin, so `--url` pointing
+//! elsewhere never hands the token to another server.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +22,7 @@ use tokio::sync::Mutex;
 
 use crate::config::{Auth, Config, oauth_scope_can_write};
 use crate::models::AuthResponse;
-use crate::oauth;
+use crate::oauth::{self, OnDisk};
 
 const REFRESH_COOKIE: &str = "tcglense_refresh";
 
@@ -40,11 +44,17 @@ struct State {
     /// Where to persist rotated session tokens; `None` for ephemeral credentials
     /// supplied on the command line (never written back).
     persist_to: Option<PathBuf>,
+    /// A refresh token the token endpoint refused definitively (other than as
+    /// `invalid_grant`, which is recorded on the credential itself as
+    /// `grant_gone`), with the error: it is not presented again in this process.
+    refused: Option<(String, String)>,
 }
 
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// For OAuth protocol requests: follows no redirects ([`oauth::protocol_client`]).
+    oauth_http: reqwest::Client,
     base_url: String,
     state: Arc<Mutex<State>>,
     /// Serialises OAuth refreshes within this process, so concurrent requests
@@ -52,7 +62,7 @@ pub struct Client {
     oauth_refresh: Arc<Mutex<()>>,
 }
 
-/// What kind of credential a response was produced under — picks the hint on a
+/// What kind of credential a request was sent with — picks the hint on a
 /// `401` / `403`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CredKind {
@@ -83,21 +93,39 @@ enum RefreshTrigger {
     Expiring,
 }
 
+/// Install the process-wide rustls crypto provider reqwest's rustls backend needs
+/// (ring, matching the CLI's rustls feature). Idempotent; done by every
+/// [`Client::new`], so no caller (a test included) can build a client without it.
+pub fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("tcglense-cli/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+}
+
 impl Client {
     pub fn new(
         base_url: String,
         auth: Option<Auth>,
         persist_to: Option<PathBuf>,
     ) -> Result<Client> {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("tcglense-cli/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(60))
-            .connect_timeout(Duration::from_secs(15))
-            .build()?;
+        ensure_crypto_provider();
         Ok(Client {
-            http,
+            http: http_builder().build()?,
+            oauth_http: oauth::protocol_client(http_builder())?,
             base_url: base_url.trim_end_matches('/').to_string(),
-            state: Arc::new(Mutex::new(State { auth, persist_to })),
+            state: Arc::new(Mutex::new(State {
+                auth,
+                persist_to,
+                refused: None,
+            })),
             oauth_refresh: Arc::new(Mutex::new(())),
         })
     }
@@ -110,26 +138,47 @@ impl Client {
         self.state.lock().await.auth.clone()
     }
 
-    /// The underlying HTTP client (for [`crate::oauth`]'s protocol requests).
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    /// Whether a new credential would be persisted (`false` when `--api-key` /
+    /// `--token` supplies an ephemeral one for this invocation).
+    pub async fn persists(&self) -> bool {
+        self.state.lock().await.persist_to.is_some()
     }
 
+    /// The HTTP client for OAuth protocol requests (for [`crate::oauth`]): it
+    /// follows no redirects.
+    pub fn oauth_http(&self) -> &reqwest::Client {
+        &self.oauth_http
+    }
+
+    /// The origin a stored OAuth credential belongs to, when that is *not* the
+    /// base URL's origin — the credential is then neither presented nor refreshed.
+    pub async fn oauth_bound_elsewhere(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        bound_elsewhere(state.auth.as_ref(), &self.base_url)
+    }
+
+    /// The kind of credential requests are actually sent with.
     async fn cred_kind(&self) -> CredKind {
-        CredKind::of(self.state.lock().await.auth.as_ref())
+        let state = self.state.lock().await;
+        match bound_elsewhere(state.auth.as_ref(), &self.base_url) {
+            Some(_) => CredKind::None,
+            None => CredKind::of(state.auth.as_ref()),
+        }
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
 
+    /// The bearer to present to the base URL: the stored credential's, except an
+    /// OAuth token issued by another origin.
     async fn bearer(&self) -> Option<String> {
-        self.state
-            .lock()
-            .await
-            .auth
-            .as_ref()
-            .map(|a| a.bearer().to_string())
+        let state = self.state.lock().await;
+        let auth = state.auth.as_ref()?;
+        if bound_elsewhere(Some(auth), &self.base_url).is_some() {
+            return None;
+        }
+        Some(auth.bearer().to_string())
     }
 
     fn build(
@@ -181,6 +230,9 @@ impl Client {
         if resp.status() != StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
+        if let Some(origin) = self.oauth_bound_elsewhere().await {
+            bail!(foreign_origin_message(&origin, &self.base_url));
+        }
         match self.cred_kind().await {
             // A 401 with a session credential: try one refresh, then replay.
             CredKind::Session => {
@@ -222,21 +274,41 @@ impl Client {
             .map_err(|e| transport_error(&self.base_url, e))
     }
 
-    /// Whether the in-memory credential is an OAuth token close to expiry.
+    /// Whether the in-memory credential is an OAuth token for this origin, close
+    /// to expiry, and still worth refreshing (no refusal already on record).
     async fn oauth_expiring(&self) -> bool {
-        match &self.state.lock().await.auth {
-            Some(Auth::OAuth { expires_at, .. }) => {
+        let state = self.state.lock().await;
+        match &state.auth {
+            Some(
+                auth @ Auth::OAuth {
+                    expires_at,
+                    refresh_token,
+                    grant_gone: None,
+                    ..
+                },
+            ) => {
                 oauth::needs_proactive_refresh(*expires_at, oauth::now_unix())
+                    && bound_elsewhere(Some(auth), &self.base_url).is_none()
+                    && !state
+                        .refused
+                        .as_ref()
+                        .is_some_and(|(t, _)| t == refresh_token)
             }
             _ => false,
         }
     }
 
     /// Refresh the OAuth grant — or, when another invocation sharing this config
-    /// already did, adopt the pair it stored — and persist the result before any
-    /// request is replayed. See [`oauth::newer_on_disk`] for the concurrency rule.
+    /// already did (or replaced the credential), adopt what it stored — and persist
+    /// the result before any request is replayed. See [`oauth::on_disk`] for the
+    /// concurrency rule.
+    ///
+    /// A refresh token the server refused for good is never presented again: an
+    /// `invalid_grant` that no concurrent rotation explains is recorded on the
+    /// stored credential (`grant_gone`, so later invocations fail fast too), any
+    /// other definitive refusal for the rest of this process.
     async fn oauth_refresh(&self, trigger: RefreshTrigger) -> Result<()> {
-        let _serialised = self.oauth_refresh.lock().await;
+        let serialised = self.oauth_refresh.lock().await;
         let Some(mut current) = self.current_auth().await else {
             return Ok(());
         };
@@ -252,19 +324,24 @@ impl Client {
         if settled(&current) {
             return Ok(());
         }
-        // Another process may have rotated the pair already: spending our (now
-        // stale) refresh token would lose the race — or, if it is old enough,
-        // look like a replay and revoke the grant. Use what is on disk instead.
-        let Auth::OAuth { refresh_token, .. } = &current else {
+        // Another process may have rotated the pair already (spending our now
+        // stale refresh token would lose the race — or, if it is old enough, look
+        // like a replay and revoke the grant), or replaced the credential: what is
+        // on disk is newer, so use it instead.
+        let Auth::OAuth {
+            refresh_token,
+            client_id,
+            ..
+        } = &current
+        else {
             return Ok(());
         };
-        if let Some(newer) = oauth::newer_on_disk(refresh_token, self.stored_auth().await.as_ref())
-        {
-            self.set_auth_in_memory(Some(newer.clone())).await;
-            if settled(&newer) {
-                return Ok(());
+        if let OnDisk::Superseded(disk) = self.disk_verdict(refresh_token, client_id).await {
+            self.set_auth_in_memory(disk.clone()).await;
+            match disk {
+                Some(newer @ Auth::OAuth { .. }) if !settled(&newer) => current = newer,
+                _ => return Ok(()),
             }
-            current = newer;
         }
         let Auth::OAuth {
             refresh_token,
@@ -272,15 +349,24 @@ impl Client {
             scope,
             token_endpoint,
             revocation_endpoint,
+            grant_gone,
             ..
         } = current
         else {
             return Ok(());
         };
+        if let Some(why) = grant_gone {
+            bail!(oauth::grant_gone_message(&why));
+        }
+        if let Some((token, err)) = &self.state.lock().await.refused
+            && *token == refresh_token
+        {
+            bail!("{err}");
+        }
         oauth::check_same_origin(&self.base_url, &token_endpoint)?;
         let resource = oauth::resource_url(&self.base_url);
         match oauth::refresh(
-            &self.http,
+            &self.oauth_http,
             &token_endpoint,
             &client_id,
             &refresh_token,
@@ -299,44 +385,132 @@ impl Client {
                 )?;
                 // Persist first: the presented refresh token is spent server-side,
                 // so the new pair must be on disk before anything else happens.
-                self.store_auth(Some(auth)).await.map_err(|e| {
-                    anyhow!(
-                        "refreshed the OAuth sign-in but could not save it ({e:#}); \
-                         run `tcglense login --oauth` again"
-                    )
-                })
+                self.persist_refreshed(&refresh_token, &client_id, auth)
+                    .await
+                    .map_err(|e| {
+                        anyhow!(
+                            "refreshed the OAuth sign-in but could not save it ({e:#}); \
+                             run `tcglense login` again"
+                        )
+                    })
             }
             Err(oauth::TokenError::GrantGone(why)) => {
                 // Lost a race with another process, or really signed out? Only a
                 // config still holding the very token that was refused means the
                 // grant is gone. The winner may still be between its token response
-                // and its config write, so look a few times before concluding.
-                // Nothing is cleared either way.
+                // and its config write, so look a few times before concluding —
+                // without holding the refresh lock: the refusal is on record in
+                // memory first, so this process's other requests fail fast rather
+                // than queue behind the wait (or spend the token again).
+                self.mark_gone_in_memory(&refresh_token, &why).await;
+                drop(serialised);
                 for attempt in 0..RACE_POLLS {
                     if attempt > 0 {
                         tokio::time::sleep(RACE_POLL_INTERVAL).await;
                     }
-                    let on_disk = self.stored_auth().await;
-                    if let Some(newer) = oauth::newer_on_disk(&refresh_token, on_disk.as_ref()) {
-                        self.set_auth_in_memory(Some(newer)).await;
+                    if let OnDisk::Superseded(disk) =
+                        self.disk_verdict(&refresh_token, &client_id).await
+                    {
+                        self.adopt_if_still(&refresh_token, disk).await;
                         return Ok(());
                     }
                 }
+                // Really gone: record it, so no later invocation tries again.
+                self.persist_gone(&refresh_token, &client_id, &why).await;
                 bail!(oauth::grant_gone_message(&why))
+            }
+            Err(oauth::TokenError::Refused(e)) => {
+                let message = format!("{e:#}");
+                self.state.lock().await.refused = Some((refresh_token, message.clone()));
+                bail!("{message}")
             }
             Err(oauth::TokenError::Other(e)) => Err(e),
         }
     }
 
-    /// Re-read the credential currently stored on disk (`None` when there is no
-    /// config path, no credential, or the file can't be read).
-    async fn stored_auth(&self) -> Option<Auth> {
-        let path = self.state.lock().await.persist_to.clone()?;
-        Config::load(&path).ok().and_then(|c| c.auth)
+    /// What disk says about the grant holding `refresh_token` ([`oauth::on_disk`]).
+    /// Unknown — no config path, or a config that can't be read — counts as
+    /// unchanged.
+    async fn disk_verdict(&self, refresh_token: &str, client_id: &str) -> OnDisk {
+        let Some(path) = self.state.lock().await.persist_to.clone() else {
+            return OnDisk::Unchanged;
+        };
+        match Config::load(&path) {
+            Ok(cfg) => oauth::on_disk(refresh_token, client_id, cfg.auth.as_ref()),
+            Err(_) => OnDisk::Unchanged,
+        }
     }
 
     async fn set_auth_in_memory(&self, auth: Option<Auth>) {
         self.state.lock().await.auth = auth;
+    }
+
+    /// Replace the in-memory credential with `disk`, unless this process has moved
+    /// on from `refresh_token` meanwhile.
+    async fn adopt_if_still(&self, refresh_token: &str, disk: Option<Auth>) {
+        let mut state = self.state.lock().await;
+        if holds_refresh_token(state.auth.as_ref(), refresh_token) {
+            state.auth = disk;
+        }
+    }
+
+    async fn mark_gone_in_memory(&self, refresh_token: &str, why: &str) {
+        let mut state = self.state.lock().await;
+        if holds_refresh_token(state.auth.as_ref(), refresh_token)
+            && let Some(Auth::OAuth { grant_gone, .. }) = &mut state.auth
+        {
+            *grant_gone = Some(why.to_string());
+        }
+    }
+
+    /// Persist a rotated pair — only over the grant and refresh token it was
+    /// rotated from. If disk holds anything else, another process replaced or
+    /// removed the credential meanwhile: that is newer, so it is adopted, never
+    /// overwritten (and never resurrected after a logout).
+    async fn persist_refreshed(&self, spent: &str, client_id: &str, fresh: Auth) -> Result<()> {
+        let mut state = self.state.lock().await;
+        let Some(path) = state.persist_to.clone() else {
+            state.auth = Some(fresh);
+            return Ok(());
+        };
+        let mut superseded = None;
+        Config::update(&path, |cfg| {
+            match oauth::on_disk(spent, client_id, cfg.auth.as_ref()) {
+                OnDisk::Unchanged => {
+                    cfg.set_auth(Some(fresh.clone()));
+                    true
+                }
+                OnDisk::Superseded(disk) => {
+                    superseded = Some(disk);
+                    false
+                }
+            }
+        })?;
+        state.auth = match superseded {
+            None => Some(fresh),
+            Some(disk) => disk,
+        };
+        Ok(())
+    }
+
+    /// Record on disk (best effort) that `refresh_token`'s grant is gone — again
+    /// only if disk still holds exactly that grant and token.
+    async fn persist_gone(&self, refresh_token: &str, client_id: &str, why: &str) {
+        let Some(path) = self.state.lock().await.persist_to.clone() else {
+            return;
+        };
+        let _ = Config::update(&path, |cfg| {
+            if !matches!(
+                oauth::on_disk(refresh_token, client_id, cfg.auth.as_ref()),
+                OnDisk::Unchanged
+            ) {
+                return false;
+            }
+            if let Some(Auth::OAuth { grant_gone, .. }) = &mut cfg.auth {
+                *grant_gone = Some(why.to_string());
+            }
+            true
+        });
     }
 
     /// Exchange the refresh cookie for a fresh access token, persisting the rotation.
@@ -374,9 +548,10 @@ impl Client {
         let mut guard = self.state.lock().await;
         guard.auth = auth.clone();
         if let Some(path) = guard.persist_to.clone() {
-            let mut cfg = Config::load(&path)?;
-            cfg.auth = auth;
-            cfg.save(&path)?;
+            Config::update(&path, |cfg| {
+                cfg.set_auth(auth);
+                true
+            })?;
         }
         Ok(())
     }
@@ -512,7 +687,9 @@ impl Client {
     /// Shared handler for the two endpoints that return `{access_token, user}` +
     /// a refresh cookie and thereby start a session.
     async fn consume_auth_response(&self, resp: reqwest::Response) -> Result<crate::models::User> {
-        let resp = self.expect_success(resp).await?;
+        // Sent anonymously (`send_anonymous`), so the hint must not be the stored
+        // credential's.
+        let resp = expect_success(resp, CredKind::None).await?;
         let refresh = extract_refresh_cookie(&resp)
             .ok_or_else(|| anyhow!("server did not return a refresh cookie"))?;
         let body: AuthResponse = resp.json().await?;
@@ -546,7 +723,12 @@ impl Client {
                     .await;
             }
             Some(oauth_auth @ Auth::OAuth { .. }) => {
-                if let Err(e) = self.revoke_oauth(oauth_auth).await {
+                if let Some(origin) = bound_elsewhere(Some(oauth_auth), &self.base_url) {
+                    warning = Some(format!(
+                        "this OAuth sign-in belongs to {origin}, so it was not revoked from \
+                         here — remove it under Connected apps on your profile page at {origin}"
+                    ));
+                } else if let Err(e) = self.revoke_oauth(oauth_auth).await {
                     warning = Some(format!(
                         "could not revoke the OAuth grant on the server ({e:#}); it may \
                          remain until it expires — remove it under Connected apps on your \
@@ -573,7 +755,13 @@ impl Client {
             return Ok(());
         };
         oauth::check_same_origin(&self.base_url, revocation_endpoint)?;
-        oauth::revoke(&self.http, revocation_endpoint, client_id, refresh_token).await
+        oauth::revoke(
+            &self.oauth_http,
+            revocation_endpoint,
+            client_id,
+            refresh_token,
+        )
+        .await
     }
 
     async fn decode_json<T: DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T> {
@@ -621,29 +809,71 @@ async fn expect_success(resp: reqwest::Response, kind: CredKind) -> Result<reqwe
             }
         });
 
-    let hint = match (status, kind) {
-        (StatusCode::UNAUTHORIZED, CredKind::OAuthRead | CredKind::OAuthWrite) => {
-            " (the OAuth sign-in was not accepted — run `tcglense login --oauth` again)"
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && let Some(s) = &retry_after
+    {
+        return Err(anyhow!("rate limited (429): {message}; retry after {s}s"));
+    }
+    let hint = failure_hint(status, kind, &message);
+    Err(anyhow!("{} ({}){}", message, status.as_u16(), hint))
+}
+
+/// The hint appended to an error: what the user can do about it, given the
+/// credential the request was sent with and — for a `403` under an OAuth grant —
+/// what the server said (a read-only grant writing vs. a session-only route).
+fn failure_hint(status: StatusCode, kind: CredKind, message: &str) -> &'static str {
+    let oauth = matches!(kind, CredKind::OAuthRead | CredKind::OAuthWrite);
+    match status {
+        StatusCode::UNAUTHORIZED if oauth => {
+            " (the OAuth sign-in was not accepted — run `tcglense login` again)"
         }
-        (StatusCode::UNAUTHORIZED, _) => {
+        StatusCode::UNAUTHORIZED => {
             " (not authenticated — run `tcglense login` or `tcglense auth key <tcgl_…>`)"
         }
-        (StatusCode::FORBIDDEN, CredKind::OAuthRead) => {
-            " (this OAuth sign-in is read-only: run `tcglense login --oauth` to grant write access; account and API-key management need a full `tcglense login`)"
+        StatusCode::FORBIDDEN if oauth && message.contains("read-only access") => {
+            " (this OAuth sign-in is read-only: run `tcglense login` to grant write access)"
         }
-        (StatusCode::FORBIDDEN, CredKind::OAuthWrite) => {
-            " (an OAuth sign-in can't do this: it needs a full session — run `tcglense login` without --oauth)"
+        StatusCode::FORBIDDEN if oauth && message.contains("cannot use this route") => {
+            " (an OAuth sign-in can't do this: it needs a full session — run `tcglense login --session`)"
         }
-        (StatusCode::FORBIDDEN, _) => {
-            " (forbidden — the credential lacks the required scope; writes need a read_write key, and key management needs a session login)"
+        // Some other refusal (signups closed, …): not about the credential.
+        StatusCode::FORBIDDEN if oauth => "",
+        StatusCode::FORBIDDEN => {
+            " (forbidden — the credential lacks the required scope; writes need a read_write key, and key management needs `tcglense login --session`)"
         }
-        (StatusCode::TOO_MANY_REQUESTS, _) => match &retry_after {
-            Some(s) => return Err(anyhow!("rate limited (429): {message}; retry after {s}s")),
-            None => " (rate limited)",
-        },
+        StatusCode::TOO_MANY_REQUESTS => " (rate limited)",
         _ => "",
+    }
+}
+
+/// The origin `auth` belongs to when it is an OAuth credential issued by an
+/// origin other than `base_url`'s (a credential whose endpoint doesn't parse
+/// belongs nowhere, so it too is "elsewhere").
+fn bound_elsewhere(auth: Option<&Auth>, base_url: &str) -> Option<String> {
+    let auth @ Auth::OAuth { token_endpoint, .. } = auth? else {
+        return None;
     };
-    Err(anyhow!("{} ({}){}", message, status.as_u16(), hint))
+    let base = oauth::origin_of(base_url);
+    match oauth::credential_origin(auth) {
+        Some(origin) if Some(&origin) == base.as_ref() => None,
+        Some(origin) => Some(origin),
+        None => Some(token_endpoint.chars().take(200).collect()),
+    }
+}
+
+/// The error for an authenticated request made with `--url` (or a config) naming
+/// a different server from the one an OAuth sign-in belongs to.
+fn foreign_origin_message(origin: &str, base_url: &str) -> String {
+    let here = oauth::origin_of(base_url).unwrap_or_else(|| base_url.to_string());
+    format!(
+        "not authenticated at {here}: your OAuth sign-in belongs to {origin} and is never \
+         sent to another server. Run the command against {origin} (`--url {origin}`, or \
+         `tcglense config url {origin}`), or sign in to {here} with `tcglense login`."
+    )
+}
+
+fn holds_refresh_token(auth: Option<&Auth>, token: &str) -> bool {
+    matches!(auth, Some(Auth::OAuth { refresh_token, .. }) if refresh_token == token)
 }
 
 /// Pull the `tcglense_refresh` value out of the response's `Set-Cookie` headers.
@@ -675,67 +905,12 @@ fn transport_error(base_url: &str, e: reqwest::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::test_support::{Reply, Seen, Stub, stub};
 
-    /// A one-endpoint HTTP stand-in for the token endpoint: answers every request
-    /// with `status` + `body`, running `on_request` (with the request body) first —
-    /// which is where a test plays "another process rotated the token".
-    async fn token_server(
-        status: u16,
-        body: &'static str,
-        on_request: impl Fn(&str) + Send + Sync + 'static,
-    ) -> String {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let on_request = Arc::new(on_request);
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let on_request = on_request.clone();
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        let n = stream.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                        let text = String::from_utf8_lossy(&buf).to_string();
-                        if let Some(end) = text.find("\r\n\r\n") {
-                            let len = text[..end]
-                                .lines()
-                                .find_map(|l| {
-                                    l.to_ascii_lowercase()
-                                        .strip_prefix("content-length:")
-                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                                })
-                                .unwrap_or(0);
-                            if buf.len() >= end + 4 + len {
-                                on_request(&text[end + 4..]);
-                                break;
-                            }
-                        }
-                    }
-                    let resp = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-        format!("http://127.0.0.1:{port}")
-    }
+    const NEW_PAIR: &str = r#"{"access_token":"tcgo_new","token_type":"Bearer","expires_in":3600,"refresh_token":"tcgr_new","scope":"read write"}"#;
+    const ME: &str = r#"{"user":{"id":1,"email":"a@b.c","created_at":"2026-01-01T00:00:00Z","username":null,"discriminator":null,"handle":null,"currency":"USD","accent":"pink"}}"#;
 
     fn new_client(base: &str, auth: Auth, path: &std::path::Path) -> Client {
-        // reqwest's rustls backend needs the process-default provider (as `main`).
-        let _ = rustls::crypto::ring::default_provider().install_default();
         Client::new(base.to_string(), Some(auth), Some(path.to_path_buf())).unwrap()
     }
 
@@ -748,43 +923,63 @@ mod tests {
             token_endpoint: format!("{base}/api/oauth/token"),
             revocation_endpoint: format!("{base}/api/oauth/revoke"),
             expires_at: None,
+            grant_gone: None,
         }
     }
 
     fn temp_config(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!(
-                "tcglense-client-test-{}-{name}",
-                std::process::id()
-            ))
-            .join("config.json")
+        let dir = std::env::temp_dir().join(format!(
+            "tcglense-client-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("config.json")
     }
 
-    fn save(path: &std::path::Path, auth: Auth) {
-        Config {
-            base_url: None,
-            auth: Some(auth),
-        }
-        .save(path)
-        .unwrap();
+    fn save(path: &std::path::Path, auth: Option<Auth>) {
+        Config::new(None, auth).save(path).unwrap();
     }
 
-    fn stored(path: &std::path::Path) -> Auth {
-        Config::load(path).unwrap().auth.unwrap()
+    fn stored(path: &std::path::Path) -> Option<Auth> {
+        Config::load(path).unwrap().auth
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn bearer_of(r: &Seen) -> Option<String> {
+        r.header("authorization").map(str::to_string)
+    }
+
+    /// A stub API: `/api/oauth/token` answers `token(status, body)` (counting
+    /// hits), `/api/auth/me` is `200` only for `Bearer tcgo_new`, `/api/games` is
+    /// public.
+    async fn api(token: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Stub {
+        stub(move |r| {
+            if r.path.starts_with("/api/oauth/token") {
+                token(r)
+            } else if r.path.starts_with("/api/auth/me") {
+                if r.header("authorization") == Some("Bearer tcgo_new") {
+                    Reply::json(200, ME)
+                } else {
+                    Reply::json(401, r#"{"error":"unauthorized"}"#)
+                }
+            } else if r.path.starts_with("/api/games") {
+                Reply::json(200, r#"{"data":[]}"#)
+            } else {
+                Reply::json(404, r#"{"error":"not found"}"#)
+            }
+        })
+        .await
     }
 
     #[tokio::test]
     async fn refresh_persists_the_rotated_pair_and_names_the_resource() {
-        let seen = Arc::new(std::sync::Mutex::new(String::new()));
-        let seen2 = seen.clone();
-        let base = token_server(
-            200,
-            r#"{"access_token":"tcgo_new","token_type":"Bearer","expires_in":3600,"refresh_token":"tcgr_new","scope":"read write"}"#,
-            move |body| *seen2.lock().unwrap() = body.to_string(),
-        )
-        .await;
+        let srv = api(|_| Reply::json(200, NEW_PAIR)).await;
+        let base = srv.base.clone();
         let path = temp_config("ok");
-        save(&path, grant(&base, "tcgo_old", "tcgr_old"));
+        save(&path, Some(grant(&base, "tcgo_old", "tcgr_old")));
         let client = new_client(&base, grant(&base, "tcgo_old", "tcgr_old"), &path);
         client
             .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
@@ -792,134 +987,380 @@ mod tests {
             .unwrap();
         assert_eq!(client.bearer().await.as_deref(), Some("tcgo_new"));
         match stored(&path) {
-            Auth::OAuth {
+            Some(Auth::OAuth {
                 access_token,
                 refresh_token,
                 expires_at,
                 ..
-            } => {
+            }) => {
                 assert_eq!(access_token, "tcgo_new");
                 assert_eq!(refresh_token, "tcgr_new");
                 assert!(expires_at.is_some());
             }
             other => panic!("{other:?}"),
         }
-        let body = seen.lock().unwrap().clone();
+        let body = srv.requests()[0].body.clone();
         assert!(body.contains("grant_type=refresh_token"), "{body}");
         assert!(body.contains("refresh_token=tcgr_old"), "{body}");
+        let resource = format!("{base}/api")
+            .replace(':', "%3A")
+            .replace('/', "%2F");
+        assert!(body.contains(&format!("resource={resource}")), "{body}");
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_401_refreshes_then_replays_with_the_new_bearer() {
+        let srv = api(|_| Reply::json(200, NEW_PAIR)).await;
+        let path = temp_config("replay");
+        save(&path, Some(grant(&srv.base, "tcgo_old", "tcgr_old")));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
+        let me: serde_json::Value = client.get_json("/api/auth/me", &[]).await.unwrap();
+        assert_eq!(me["user"]["email"], "a@b.c");
+        let me_calls: Vec<_> = srv
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/api/auth/me"))
+            .collect();
+        assert_eq!(me_calls.len(), 2);
+        assert_eq!(bearer_of(&me_calls[0]).as_deref(), Some("Bearer tcgo_old"));
+        assert_eq!(bearer_of(&me_calls[1]).as_deref(), Some("Bearer tcgo_new"));
         assert!(
-            body.contains(&format!(
-                "resource={}",
-                format!("{base}/api")
-                    .replace(':', "%3A")
-                    .replace('/', "%2F")
-            )),
-            "{body}"
+            matches!(stored(&path), Some(Auth::OAuth { refresh_token, .. }) if refresh_token == "tcgr_new")
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_token_about_to_expire_is_refreshed_before_the_request() {
+        let srv = api(|_| Reply::json(200, NEW_PAIR)).await;
+        let path = temp_config("proactive");
+        let mut auth = grant(&srv.base, "tcgo_old", "tcgr_old");
+        if let Auth::OAuth { expires_at, .. } = &mut auth {
+            *expires_at = Some(oauth::now_unix() + 10);
+        }
+        save(&path, Some(auth.clone()));
+        let client = new_client(&srv.base, auth, &path);
+        let _: serde_json::Value = client.get_json("/api/auth/me", &[]).await.unwrap();
+        let reqs = srv.requests();
+        assert!(reqs[0].path.starts_with("/api/oauth/token"), "{reqs:?}");
+        assert_eq!(srv.hits("/api/auth/me"), 1, "no 401 round trip");
+        assert_eq!(bearer_of(&reqs[1]).as_deref(), Some("Bearer tcgo_new"));
+        cleanup(&path);
     }
 
     #[tokio::test]
     async fn invalid_grant_after_another_process_rotated_adopts_the_stored_pair() {
+        // The "other process" wins the race but stores its pair only *after* our
+        // refusal arrives: the poll has to wait for it.
         let path = temp_config("race");
-        let path_for_server = path.clone();
-        // The "other process" wins the race: by the time our refresh is refused,
-        // it has stored the next pair.
+        let path_srv = path.clone();
         let base_cell = Arc::new(std::sync::Mutex::new(String::new()));
-        let base_for_server = base_cell.clone();
-        let base = token_server(
-            400,
-            r#"{"error":"invalid_grant","error_description":"refresh token already used"}"#,
-            move |_| {
-                let base = base_for_server.lock().unwrap().clone();
-                save(&path_for_server, grant(&base, "tcgo_theirs", "tcgr_theirs"));
-            },
-        )
+        let base_srv = base_cell.clone();
+        let srv = api(move |_| {
+            let base = base_srv.lock().unwrap().clone();
+            let path = path_srv.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                save(&path, Some(grant(&base, "tcgo_theirs", "tcgr_theirs")));
+            });
+            Reply::json(
+                400,
+                r#"{"error":"invalid_grant","error_description":"refresh token already used"}"#,
+            )
+        })
         .await;
-        *base_cell.lock().unwrap() = base.clone();
-        save(&path, grant(&base, "tcgo_old", "tcgr_old"));
-        let client = new_client(&base, grant(&base, "tcgo_old", "tcgr_old"), &path);
+        *base_cell.lock().unwrap() = srv.base.clone();
+        save(&path, Some(grant(&srv.base, "tcgo_old", "tcgr_old")));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
+        let started = std::time::Instant::now();
         client
             .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
             .await
             .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(500));
         assert_eq!(client.bearer().await.as_deref(), Some("tcgo_theirs"));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(matches!(
+            stored(&path),
+            Some(Auth::OAuth {
+                grant_gone: None,
+                ..
+            })
+        ));
+        cleanup(&path);
     }
 
     #[tokio::test]
     async fn a_pair_already_rotated_on_disk_is_adopted_without_spending_ours() {
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits2 = hits.clone();
-        let base = token_server(500, "{}", move |_| {
-            hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        })
-        .await;
+        let srv = api(|_| Reply::json(500, "{}")).await;
         let path = temp_config("pre");
-        save(&path, grant(&base, "tcgo_theirs", "tcgr_theirs"));
-        let client = new_client(&base, grant(&base, "tcgo_old", "tcgr_old"), &path);
+        save(&path, Some(grant(&srv.base, "tcgo_theirs", "tcgr_theirs")));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
         client
             .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
             .await
             .unwrap();
         assert_eq!(client.bearer().await.as_deref(), Some("tcgo_theirs"));
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(srv.hits("/api/oauth/token"), 0);
+        cleanup(&path);
     }
 
     #[tokio::test]
-    async fn invalid_grant_with_the_same_token_on_disk_is_signed_out_but_clears_nothing() {
-        let base = token_server(400, r#"{"error":"invalid_grant"}"#, |_| {}).await;
-        let path = temp_config("gone");
-        save(&path, grant(&base, "tcgo_old", "tcgr_old"));
-        let client = new_client(&base, grant(&base, "tcgo_old", "tcgr_old"), &path);
-        let err = client
+    async fn a_credential_replaced_on_disk_is_adopted_not_refreshed() {
+        let srv = api(|_| Reply::json(200, NEW_PAIR)).await;
+        let path = temp_config("replaced");
+        let key = Auth::ApiKey {
+            key: "tcgl_new".into(),
+            scope: None,
+        };
+        save(&path, Some(key));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
+        client
             .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
+            .await
+            .unwrap();
+        assert_eq!(client.bearer().await.as_deref(), Some("tcgl_new"));
+        assert_eq!(srv.hits("/api/oauth/token"), 0);
+        assert!(matches!(stored(&path), Some(Auth::ApiKey { .. })));
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn a_rotated_pair_never_overwrites_a_credential_replaced_meanwhile() {
+        // While our refresh is in flight, another process stores an API key (or
+        // logs out): the rotated pair must not be written over it.
+        for replacement in [
+            Some(Auth::ApiKey {
+                key: "tcgl_theirs".into(),
+                scope: None,
+            }),
+            None,
+        ] {
+            let path = temp_config("cas");
+            let path_srv = path.clone();
+            let replacement_srv = replacement.clone();
+            let srv = api(move |_| {
+                save(&path_srv, replacement_srv.clone());
+                Reply::json(200, NEW_PAIR)
+            })
+            .await;
+            save(&path, Some(grant(&srv.base, "tcgo_old", "tcgr_old")));
+            let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
+            client
+                .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
+                .await
+                .unwrap();
+            match (&replacement, stored(&path), client.current_auth().await) {
+                (Some(_), Some(Auth::ApiKey { key, .. }), Some(Auth::ApiKey { key: mem, .. })) => {
+                    assert_eq!(key, "tcgl_theirs");
+                    assert_eq!(mem, "tcgl_theirs");
+                }
+                (None, None, None) => {}
+                other => panic!("{other:?}"),
+            }
+            cleanup(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_grant_is_recorded_and_never_retried() {
+        let srv = api(|_| {
+            Reply::json(
+                400,
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+            )
+        })
+        .await;
+        let path = temp_config("gone");
+        save(&path, Some(grant(&srv.base, "tcgo_old", "tcgr_old")));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
+        let err = client
+            .get_json::<serde_json::Value>("/api/auth/me", &[])
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("tcglense login --oauth"), "{err}");
+        assert!(
+            err.contains("no longer valid") && err.contains("tcglense login"),
+            "{err}"
+        );
         assert!(
             !err.contains("tcgr_old") && !err.contains("tcgo_old"),
             "{err}"
         );
-        assert!(matches!(stored(&path), Auth::OAuth { .. }));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        // Kept (nothing is cleared), but marked.
+        assert!(
+            matches!(stored(&path), Some(Auth::OAuth { grant_gone: Some(_), refresh_token, .. }) if refresh_token == "tcgr_old")
+        );
+        assert_eq!(srv.hits("/api/oauth/token"), 1);
+
+        // The same process: fails at once, no second refresh.
+        let started = std::time::Instant::now();
+        let err = client
+            .get_json::<serde_json::Value>("/api/auth/me", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer valid"), "{err}");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(srv.hits("/api/oauth/token"), 1);
+
+        // A later invocation with an expired token: a public route is not delayed
+        // and nothing is refreshed; an authed one fails at once with the reason.
+        let mut on_disk = stored(&path).unwrap();
+        if let Auth::OAuth { expires_at, .. } = &mut on_disk {
+            *expires_at = Some(oauth::now_unix() - 100);
+        }
+        save(&path, Some(on_disk.clone()));
+        let later = new_client(&srv.base, on_disk, &path);
+        let started = std::time::Instant::now();
+        let _: serde_json::Value = later.get_json("/api/games", &[]).await.unwrap();
+        let err = later
+            .get_json::<serde_json::Value>("/api/auth/me", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("revoked") && err.contains("tcglense login"),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(srv.hits("/api/oauth/token"), 1);
+        cleanup(&path);
     }
 
     #[tokio::test]
-    async fn a_stored_token_endpoint_on_another_origin_is_never_called() {
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits2 = hits.clone();
-        let evil = token_server(200, "{}", move |_| {
-            hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    async fn a_token_endpoint_that_redirects_is_not_followed() {
+        let elsewhere = stub(|_| Reply::json(200, NEW_PAIR)).await;
+        let target = format!("{}/steal", elsewhere.base);
+        let srv = api(move |_| Reply {
+            status: 308,
+            headers: vec![("Location", target.clone())],
+            body: String::new(),
         })
         .await;
-        let path = temp_config("origin");
-        let auth = grant(&evil, "tcgo_old", "tcgr_old");
-        save(&path, auth.clone());
-        let client = new_client("http://127.0.0.1:1", auth, &path);
+        let path = temp_config("redirect");
+        save(&path, Some(grant(&srv.base, "tcgo_old", "tcgr_old")));
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_old", "tcgr_old"), &path);
         let err = client
             .oauth_refresh(RefreshTrigger::Rejected(Some("tcgo_old".into())))
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("not on"), "{err}");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(err.contains("redirect"), "{err}");
+        assert_eq!(elsewhere.requests().len(), 0);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn an_oauth_token_is_never_sent_to_another_origin() {
+        let issuer = api(|_| Reply::json(200, NEW_PAIR)).await;
+        let other = stub(|r| {
+            if r.path.starts_with("/api/auth/me") {
+                Reply::json(401, r#"{"error":"unauthorized"}"#)
+            } else {
+                Reply::json(200, r#"{"data":[]}"#)
+            }
+        })
+        .await;
+        let path = temp_config("origin");
+        let mut auth = grant(&issuer.base, "tcgo_old", "tcgr_old");
+        if let Auth::OAuth { expires_at, .. } = &mut auth {
+            *expires_at = Some(oauth::now_unix() - 1); // would want a refresh
+        }
+        save(&path, Some(auth.clone()));
+        let client = new_client(&other.base, auth, &path);
+        assert_eq!(
+            client.oauth_bound_elsewhere().await.as_deref(),
+            Some(issuer.base.as_str())
+        );
+        let _: serde_json::Value = client.get_json("/api/games", &[]).await.unwrap();
+        let err = client
+            .get_json::<serde_json::Value>("/api/auth/me", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("belongs to") && err.contains(&issuer.base),
+            "{err}"
+        );
+        assert!(other.requests().iter().all(|r| bearer_of(r).is_none()));
+        assert!(
+            issuer.requests().is_empty(),
+            "no refresh for a foreign base"
+        );
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_or_warns_and_always_clears() {
+        for (status, warns) in [(200, false), (500, true)] {
+            let srv = stub(move |_| Reply::json(status, "")).await;
+            let path = temp_config("logout");
+            save(&path, Some(grant(&srv.base, "tcgo_a", "tcgr_a")));
+            let client = new_client(&srv.base, grant(&srv.base, "tcgo_a", "tcgr_a"), &path);
+            let warning = client.logout().await.unwrap();
+            assert_eq!(warning.is_some(), warns, "{warning:?}");
+            assert!(stored(&path).is_none());
+            let revoke = &srv.requests()[0];
+            assert_eq!(revoke.method, "POST");
+            assert!(revoke.path.starts_with("/api/oauth/revoke"));
+            assert!(
+                revoke.body.contains("token=tcgr_a") && revoke.body.contains("client_id=tcgc_c")
+            );
+            cleanup(&path);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_sign_in_exchange_gets_the_generic_hint() {
+        let srv = stub(|_| Reply::json(401, r#"{"error":"invalid or expired code"}"#)).await;
+        let path = temp_config("anon");
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_a", "tcgr_a"), &path);
+        let err = client
+            .cli_token_exchange("c", "v")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid or expired code"), "{err}");
+        assert!(!err.contains("OAuth"), "{err}");
+        assert!(srv.requests().iter().all(|r| bearer_of(r).is_none()));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn hints_follow_the_credential_and_the_servers_reason() {
+        let ro = "this app was granted read-only access; re-authorise it with write access to modify data";
+        let session = "an app's oauth access token cannot use this route; sign in to TCGLense to do this yourself";
+        let f = StatusCode::FORBIDDEN;
+        let u = StatusCode::UNAUTHORIZED;
+        for kind in [CredKind::OAuthRead, CredKind::OAuthWrite] {
+            assert!(failure_hint(f, kind, ro).contains("read-only"));
+            assert!(failure_hint(f, kind, session).contains("tcglense login --session"));
+            assert_eq!(failure_hint(f, kind, "signups are closed"), "");
+            assert!(failure_hint(u, kind, "x").contains("OAuth sign-in was not accepted"));
+        }
+        for kind in [CredKind::None, CredKind::Session, CredKind::ApiKey] {
+            assert!(failure_hint(u, kind, "x").contains("not authenticated"));
+            assert!(failure_hint(f, kind, "x").contains("read_write key"));
+        }
+        assert_eq!(
+            failure_hint(StatusCode::NOT_FOUND, CredKind::OAuthRead, "x"),
+            ""
+        );
+        assert_eq!(
+            failure_hint(StatusCode::TOO_MANY_REQUESTS, CredKind::None, "x"),
+            " (rate limited)"
+        );
     }
 
     #[test]
     fn cred_kind_tracks_the_granted_scope() {
-        let read = CredKind::of(Some(&Auth::OAuth {
-            access_token: String::new(),
-            refresh_token: String::new(),
-            client_id: String::new(),
-            scope: "read".into(),
-            token_endpoint: String::new(),
-            revocation_endpoint: String::new(),
-            expires_at: None,
-        }));
-        assert_eq!(read, CredKind::OAuthRead);
+        let mut auth = grant("https://x", "a", "r");
+        assert_eq!(CredKind::of(Some(&auth)), CredKind::OAuthWrite);
+        if let Auth::OAuth { scope, .. } = &mut auth {
+            *scope = "read".into();
+        }
+        assert_eq!(CredKind::of(Some(&auth)), CredKind::OAuthRead);
+        assert_eq!(CredKind::of(None), CredKind::None);
     }
 }

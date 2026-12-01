@@ -23,20 +23,33 @@ public TCGLense HTTP JSON API (default origin `https://tcglense.com`).
   `{base}/sets/{code}/drops`). The public collection/wish-list surfaces reuse it too.
 - `src/client.rs` — thin async HTTP layer (auth header, one-shot 401 refresh — and,
   for OAuth, a proactive refresh near expiry — persisting a rotated pair before the
-  replay).
-- `src/config.rs` — the `0600` config file (written via temp file + rename) and the
-  stored credential `Auth`, tagged by `kind`: `session` (`tcglense login`: session JWT
-  + the site's refresh cookie; the only kind session-only routes accept), `api_key`
-  (`tcgl_`), `oauth` (`tcglense login --oauth`: a delegated `tcgo_`/`tcgr_` grant with
-  its client id, granted scope and the token/revocation endpoints, re-checked against
-  the base URL's origin before each use).
+  replay). An OAuth credential is bound to the origin of its token endpoint: it is
+  never presented to (or refreshed for) a base URL on another origin. A refresh
+  token refused with `invalid_grant` (and not explained by a concurrent rotation) is
+  marked `grant_gone` on disk and never presented again. OAuth protocol requests go
+  through `oauth_http`, which follows no redirects.
+- `src/config.rs` — the `0600` config file (written via temp file + rename, through
+  any symlink; read-modify-writes go through `Config::update`, which holds an
+  advisory lock on a sibling `.config.json.lock`) and the stored credential `Auth`,
+  tagged by `kind`: `oauth` (`tcglense login`, the default; `--oauth` requires it:
+  a delegated `tcgo_`/`tcgr_` grant with its client id, granted scope and the
+  token/revocation endpoints, re-checked against the base URL's origin before each
+  use), `session` (`tcglense login --session`, also the fallback on a server without
+  OAuth: session JWT + the site's refresh cookie; the only kind session-only routes
+  accept), `api_key` (`tcgl_`). Parsing is forward-tolerant: an unknown `kind` loads
+  as signed out (and is kept on save), unknown top-level fields survive saves.
+- `src/commands/auth.rs` — `route_login` is the pure login decision (OAuth by
+  default; session fallback only when discovery says OAuth is not offered and
+  neither `--oauth` nor `--read-only` was given).
 - `src/weblogin.rs` — the browser half of both sign-ins: the loopback listener,
   PKCE secrets (hex challenge for the site flow, S256 for OAuth) and callback
   validation (`state`, plus `iss` for OAuth). One listener; don't fork it.
 - `src/oauth.rs` — the OAuth 2.1 protocol steps (discovery, registration, authorize
   URL, code exchange, refresh, revocation) and the pure rules around a stored grant,
-  incl. `newer_on_disk`: before spending or giving up on a refresh token, adopt a pair
-  another `tcglense` process already rotated into the config. The OAuth endpoints are
+  incl. `on_disk`: before spending or giving up on a refresh token, and before
+  persisting a rotated pair, compare with the config — unless it still holds this
+  grant and refresh token, what is on disk is newer (a pair another `tcglense`
+  process rotated, a new login, an API key, a logout) and wins. The OAuth endpoints are
   intentionally absent from the server's OpenAPI document, so they never show up in
   `scripts/api-endpoints.txt`.
 - `src/models.rs` — wire types.

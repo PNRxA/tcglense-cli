@@ -21,7 +21,7 @@ pub const DEFAULT_BASE_URL: &str = "https://tcglense.com";
 ///   short-lived access token plus the opaque refresh token captured from the
 ///   `tcglense_refresh` cookie). The full-access credential.
 /// - `api_key` — a `tcgl_` programmatic key.
-/// - `oauth` — a delegated OAuth 2.1 grant (`tcglense login --oauth`): a `tcgo_`
+/// - `oauth` — a delegated OAuth 2.1 grant (`tcglense login`, the default): a `tcgo_`
 ///   access token plus a rotating `tcgr_` refresh token, scoped `read` or
 ///   `read write`, revocable from the profile's "Connected apps". See
 ///   [`crate::oauth`].
@@ -61,8 +61,20 @@ pub enum Auth {
         /// When the access token expires (Unix seconds), for a proactive refresh.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<i64>,
+        /// Set once the token endpoint has refused this very refresh token for good
+        /// (`invalid_grant`: revoked under Connected apps, expired, or killed by a
+        /// replay) and no other process had rotated the pair: the server's reason.
+        /// A grant marked so is never refreshed again — every invocation would
+        /// otherwise pay a token-endpoint round trip (and the lost-race wait) for a
+        /// refusal it already knows — and an authenticated request fails at once
+        /// with "sign in again". A fresh `login` replaces the credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_gone: Option<String>,
     },
 }
+
+/// The credential kinds this version understands (the `kind` tag of [`Auth`]).
+const KNOWN_AUTH_KINDS: [&str; 3] = ["api_key", "session", "oauth"];
 
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,6 +96,7 @@ impl std::fmt::Debug for Auth {
                 token_endpoint,
                 revocation_endpoint,
                 expires_at,
+                grant_gone,
                 ..
             } => f
                 .debug_struct("OAuth")
@@ -94,6 +107,7 @@ impl std::fmt::Debug for Auth {
                 .field("token_endpoint", token_endpoint)
                 .field("revocation_endpoint", revocation_endpoint)
                 .field("expires_at", expires_at)
+                .field("grant_gone", grant_gone)
                 .finish(),
         }
     }
@@ -123,7 +137,15 @@ impl Auth {
                 Some(u) => format!("session as {}", u.email),
                 None => "session".to_string(),
             },
-            Auth::OAuth { scope, .. } => format!("OAuth, {}", oauth_access_label(scope)),
+            Auth::OAuth {
+                scope,
+                grant_gone: None,
+                ..
+            } => format!("OAuth, {}", oauth_access_label(scope)),
+            Auth::OAuth { scope, .. } => format!(
+                "OAuth, {} — no longer valid; run `tcglense login` to sign in again",
+                oauth_access_label(scope)
+            ),
         }
     }
 
@@ -146,6 +168,7 @@ impl Auth {
                 token_endpoint,
                 revocation_endpoint,
                 expires_at,
+                grant_gone,
                 ..
             } => Auth::OAuth {
                 access_token: R.into(),
@@ -155,6 +178,7 @@ impl Auth {
                 token_endpoint,
                 revocation_endpoint,
                 expires_at,
+                grant_gone,
             },
         }
     }
@@ -174,15 +198,116 @@ pub fn oauth_access_label(scope: &str) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// The persisted configuration.
+///
+/// Parsing is forward-tolerant, so a config written by a *newer* `tcglense` never
+/// bricks this one: a credential of a `kind` this version doesn't know is treated
+/// as "signed out" (see [`Config::unrecognised_auth_kind`]) yet kept verbatim on
+/// the next save, and unknown top-level fields are carried through untouched. A
+/// credential of a known kind that fails to parse is still an error.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "RawConfig", into = "RawConfig")]
 pub struct Config {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// A stored credential of a kind this version does not understand, kept as-is
+    /// (it is not ours to drop) until a login or logout replaces it.
+    foreign_auth: Option<serde_json::Value>,
+    /// Top-level fields this version does not know, carried through saves.
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Hand-written so neither a credential nor an unknown field's value is printed.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("base_url", &self.base_url)
+            .field("auth", &self.auth)
+            .field("foreign_auth_kind", &self.unrecognised_auth_kind())
+            .field("extra", &self.extra.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// The on-disk shape of [`Config`].
+#[derive(Serialize, Deserialize)]
+struct RawConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TryFrom<RawConfig> for Config {
+    type Error = String;
+
+    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
+        let mut cfg = Config {
+            base_url: raw.base_url,
+            extra: raw.extra,
+            ..Config::default()
+        };
+        match raw.auth {
+            None | Some(serde_json::Value::Null) => {}
+            Some(value) => match serde_json::from_value::<Auth>(value.clone()) {
+                Ok(auth) => cfg.auth = Some(auth),
+                Err(e) => match auth_kind(&value) {
+                    Some(kind) if !KNOWN_AUTH_KINDS.contains(&kind) => {
+                        cfg.foreign_auth = Some(value);
+                    }
+                    _ => return Err(format!("invalid stored credential: {e}")),
+                },
+            },
+        }
+        Ok(cfg)
+    }
+}
+
+impl From<Config> for RawConfig {
+    fn from(cfg: Config) -> Self {
+        RawConfig {
+            base_url: cfg.base_url,
+            auth: match cfg.auth {
+                Some(auth) => serde_json::to_value(auth).ok(),
+                None => cfg.foreign_auth,
+            },
+            extra: cfg.extra,
+        }
+    }
+}
+
+fn auth_kind(value: &serde_json::Value) -> Option<&str> {
+    value.get("kind").and_then(|k| k.as_str())
 }
 
 impl Config {
+    /// A config holding just these two fields.
+    #[cfg(test)]
+    pub fn new(base_url: Option<String>, auth: Option<Auth>) -> Config {
+        Config {
+            base_url,
+            auth,
+            ..Config::default()
+        }
+    }
+
+    /// The `kind` of a stored credential this version does not understand (written
+    /// by a newer `tcglense`), if there is one. Such a config loads as signed out.
+    pub fn unrecognised_auth_kind(&self) -> Option<String> {
+        self.foreign_auth
+            .as_ref()
+            .map(|v| auth_kind(v).unwrap_or("?").chars().take(40).collect())
+    }
+
+    /// Replace the stored credential (a login or logout), dropping any credential
+    /// of an unknown kind along with it.
+    pub fn set_auth(&mut self, auth: Option<Auth>) {
+        self.auth = auth;
+        self.foreign_auth = None;
+    }
+
     /// Resolve the config file path from an explicit override, `$TCGLENSE_CONFIG`,
     /// or the platform config directory.
     pub fn resolve_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -218,29 +343,121 @@ impl Config {
     /// or a concurrent reader therefore sees either the old file or the new one,
     /// never a torn write — which matters for a rotated OAuth refresh token, whose
     /// predecessor is already spent server-side.
+    ///
+    /// A symlinked config (dotfile managers, `TCGLENSE_CONFIG` pointing at a link)
+    /// stays a symlink: the link is resolved and the file it points to is the one
+    /// replaced. Where no temp file can be created next to that file (a writable
+    /// file in a read-only directory), it is rewritten in place as before.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let target = resolve_symlinks(path);
+        let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating config dir {}", parent.display()))?;
         }
         let json = serde_json::to_vec_pretty(self)?;
-        let file_name = path
+        let file_name = target
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "config.json".into());
-        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-        let result = write_synced(&tmp, &json).and_then(|()| {
-            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
-        });
+        let tmp = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        let result = match write_synced(&tmp, &json) {
+            Ok(()) => std::fs::rename(&tmp, &target)
+                .with_context(|| format!("replacing {}", target.display())),
+            Err(e) if is_permission_denied(&e) && target.is_file() => {
+                write_in_place(&target, &json)
+            }
+            Err(e) => Err(e),
+        };
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         result.with_context(|| format!("writing config at {}", path.display()))?;
-        restrict_permissions(path);
+        restrict_permissions(&target);
         sync_dir(parent);
         Ok(())
     }
+}
+
+impl Config {
+    /// Read-modify-write the config at `path` under an exclusive advisory lock (a
+    /// sibling `.{name}.lock` file), so two `tcglense` processes updating it at once
+    /// can't lose each other's change between the read and the rename. `change`
+    /// returns whether to write. Readers take no lock: the atomic rename in
+    /// [`Config::save`] already means they never see a torn file. Where the
+    /// platform can't lock, the update still happens, unlocked.
+    pub fn update(path: &Path, change: impl FnOnce(&mut Config) -> bool) -> Result<()> {
+        let _lock = lock_config(path);
+        let mut cfg = Config::load(path)?;
+        if change(&mut cfg) {
+            cfg.save(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Take the advisory lock that serialises [`Config::update`]s of `path` (released
+/// when the returned file is dropped). `None` when it can't be taken.
+fn lock_config(path: &Path) -> Option<std::fs::File> {
+    let target = resolve_symlinks(path);
+    let name = target.file_name()?.to_string_lossy().into_owned();
+    let lock_path = target.with_file_name(format!(".{name}.lock"));
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Follow `path` through any chain of symlinks (relative targets resolve against
+/// the link's own directory) to the file that should actually be written — which
+/// may not exist yet (a dangling link). Gives up after 40 hops (a loop), returning
+/// where it got to.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        let is_link = std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            break;
+        }
+        let Ok(link) = std::fs::read_link(&current) else {
+            break;
+        };
+        current = if link.is_absolute() {
+            link
+        } else {
+            current.parent().map(|p| p.join(&link)).unwrap_or(link)
+        };
+    }
+    current
+}
+
+fn is_permission_denied(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
+/// The pre-atomic fallback: truncate and rewrite the existing file, then fsync.
+fn write_in_place(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Create `path` fresh (owner-only on Unix), write `bytes` and fsync it.
@@ -289,13 +506,13 @@ mod tests {
 
     #[test]
     fn config_round_trips_through_json() {
-        let cfg = Config {
-            base_url: Some("https://example.com".into()),
-            auth: Some(Auth::ApiKey {
+        let cfg = Config::new(
+            Some("https://example.com".into()),
+            Some(Auth::ApiKey {
                 key: "tcgl_abc123".into(),
                 scope: Some("read_write".into()),
             }),
-        };
+        );
         let json = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back.base_url.as_deref(), Some("https://example.com"));
@@ -337,15 +554,13 @@ mod tests {
             token_endpoint: "https://example.com/api/oauth/token".into(),
             revocation_endpoint: "https://example.com/api/oauth/revoke".into(),
             expires_at: Some(1_700_000_000),
+            grant_gone: None,
         }
     }
 
     #[test]
     fn oauth_auth_round_trips_with_kind_tag() {
-        let cfg = Config {
-            base_url: Some("https://example.com".into()),
-            auth: Some(oauth_auth()),
-        };
+        let cfg = Config::new(Some("https://example.com".into()), Some(oauth_auth()));
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"kind\":\"oauth\""), "got {json}");
         let back: Config = serde_json::from_str(&json).unwrap();
@@ -358,7 +573,9 @@ mod tests {
                 token_endpoint,
                 revocation_endpoint,
                 expires_at,
+                grant_gone,
             }) => {
+                assert_eq!(grant_gone, None);
                 assert_eq!(access_token, "tcgo_access");
                 assert_eq!(refresh_token, "tcgr_refresh");
                 assert_eq!(client_id, "tcgc_client");
@@ -448,10 +665,7 @@ mod tests {
     fn save_is_atomic_and_owner_only() {
         let dir = std::env::temp_dir().join(format!("tcglense-cfg-test-{}", std::process::id()));
         let path = dir.join("config.json");
-        let cfg = Config {
-            base_url: None,
-            auth: Some(oauth_auth()),
-        };
+        let cfg = Config::new(None, Some(oauth_auth()));
         cfg.save(&path).unwrap();
         cfg.save(&path).unwrap(); // overwrite in place
         let back = Config::load(&path).unwrap();
@@ -469,6 +683,99 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tcglense-cfg-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_credential_kind_from_a_newer_version_loads_as_signed_out_and_survives_a_save() {
+        let dir = temp_dir("foreign");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"base_url":"https://x.example","future_top_level":{"a":1},
+                "auth":{"kind":"passkey","secret":"s3cret"}}"#,
+        )
+        .unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        assert!(cfg.auth.is_none());
+        assert_eq!(cfg.unrecognised_auth_kind().as_deref(), Some("passkey"));
+        assert!(!format!("{cfg:?}").contains("s3cret"));
+        // An unrelated save (`config url`) keeps both the credential and the field.
+        cfg.base_url = Some("https://y.example".into());
+        cfg.save(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["auth"]["secret"], "s3cret");
+        assert_eq!(raw["future_top_level"]["a"], 1);
+        assert_eq!(raw["base_url"], "https://y.example");
+        // A login or logout replaces it.
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.set_auth(None);
+        cfg.save(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw.get("auth").is_none(), "{raw}");
+        assert_eq!(raw["future_top_level"]["a"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_credential_of_a_known_kind_is_still_an_error() {
+        assert!(serde_json::from_str::<Config>(r#"{"auth":{"kind":"oauth"}}"#).is_err());
+        assert!(serde_json::from_str::<Config>(r#"{"auth":{"key":"tcgl_x"}}"#).is_err());
+        let cfg: Config = serde_json::from_str(r#"{"auth":null}"#).unwrap();
+        assert!(cfg.auth.is_none() && cfg.unrecognised_auth_kind().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_symlink_keeps_the_link_and_updates_its_target() {
+        let dir = temp_dir("symlink");
+        let real_dir = dir.join("dotfiles");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let target = real_dir.join("tcglense.json");
+        std::fs::write(&target, "{}").unwrap();
+        let link_dir = dir.join("config");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let link = link_dir.join("config.json");
+        // A relative link, resolved against the link's own directory.
+        std::os::unix::fs::symlink("../dotfiles/tcglense.json", &link).unwrap();
+        Config::new(Some("https://a.example".into()), Some(oauth_auth()))
+            .save(&link)
+            .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let back = Config::load(&target).unwrap();
+        assert_eq!(back.base_url.as_deref(), Some("https://a.example"));
+        assert!(matches!(back.auth, Some(Auth::OAuth { .. })));
+        // No temp file was left next to either.
+        for d in [&real_dir, &link_dir] {
+            assert_eq!(std::fs::read_dir(d).unwrap().count(), 1, "{d:?}");
+        }
+        // A dangling link is followed too: the target is created, the link kept.
+        let dangling = link_dir.join("dangling.json");
+        let fresh = real_dir.join("fresh.json");
+        std::os::unix::fs::symlink(&fresh, &dangling).unwrap();
+        Config::new(None, None).save(&dangling).unwrap();
+        assert!(fresh.is_file());
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

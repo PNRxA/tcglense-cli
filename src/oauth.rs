@@ -1,4 +1,4 @@
-//! OAuth 2.1 sign-in (`tcglense login --oauth`): the protocol steps against the
+//! OAuth 2.1 sign-in (`tcglense login`, the default; `--oauth` requires it): the protocol steps against the
 //! server's authorization server — discovery (RFC 8414), dynamic client
 //! registration (RFC 7591), the authorization URL, the PKCE code exchange, refresh
 //! and revocation (RFC 7009) — plus the small pure rules the client applies to a
@@ -32,11 +32,39 @@ pub const SCOPE_READ: &str = "read";
 /// Refresh proactively when the access token has less than this left.
 const EXPIRY_MARGIN_SECS: i64 = 60;
 
-/// Shown when discovery 404s: OAuth is opt-in for self-hosters, and older servers
-/// lack it entirely.
-pub const OAUTH_DISABLED: &str = "OAuth is not enabled on this server (its \
-    /.well-known/oauth-authorization-server document is missing). Sign in with plain \
-    `tcglense login` instead, or ask the server's operator to set OAUTH_ENABLED=true.";
+/// Shown when discovery finds no metadata document: OAuth is opt-in for
+/// self-hosters, and older servers lack it entirely. `why` says what came back.
+pub fn oauth_disabled(why: &str) -> String {
+    format!(
+        "OAuth is not enabled on this server (its /.well-known/oauth-authorization-server \
+         document {why}). Sign in with `tcglense login --session` instead, or ask the \
+         server's operator to set OAUTH_ENABLED=true."
+    )
+}
+
+/// The HTTP client for OAuth protocol requests (discovery, registration, token,
+/// revocation). It follows **no** redirects — a redirected token or revocation
+/// POST would re-send its form body (refresh token, code + PKCE verifier) to
+/// wherever `Location` points, past every same-origin check — and every caller
+/// treats a `3xx` as an error ([`refuse_redirect`]).
+pub fn protocol_client(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
+    builder.redirect(reqwest::redirect::Policy::none()).build()
+}
+
+/// The error for an OAuth endpoint that answered with a redirect.
+fn refuse_redirect(what: &str, url: &str, resp: &reqwest::Response) -> anyhow::Error {
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(|l| format!(" to {}", sanitize(l)))
+        .unwrap_or_default();
+    anyhow!(
+        "the OAuth {what} at {url} answered with a redirect ({}{location}); refusing to \
+         follow it. Point the CLI at the server's exact public origin (`tcglense config url …`).",
+        resp.status().as_u16()
+    )
+}
 
 /// The authorization-server metadata (the fields the CLI uses).
 #[derive(Debug, Clone, Deserialize)]
@@ -66,24 +94,82 @@ pub fn resource_url(base_url: &str) -> String {
     format!("{}/api", base_url.trim_end_matches('/'))
 }
 
+/// Why discovery produced no usable metadata.
+#[derive(Debug)]
+pub enum DiscoveryError {
+    /// The server does not offer OAuth: the metadata document is missing (`404`),
+    /// or a successful response is not OAuth metadata (a server that also serves
+    /// the web app answers unknown paths with its `index.html` and a `200`).
+    NotEnabled(String),
+    /// Anything else: unreachable, a `5xx` / other error status, a redirect, or a
+    /// metadata document that doesn't describe this server.
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for DiscoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiscoveryError::NotEnabled(m) => write!(f, "{m}"),
+            DiscoveryError::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for DiscoveryError {}
+
 /// `GET {base}/.well-known/oauth-authorization-server`, validated against `base`.
-pub async fn discover(http: &reqwest::Client, base_url: &str) -> Result<Metadata> {
+pub async fn discover(http: &reqwest::Client, base_url: &str) -> Result<Metadata, DiscoveryError> {
+    use DiscoveryError::{Failed, NotEnabled};
     let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/.well-known/oauth-authorization-server");
     let resp = http
-        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .get(&url)
         .send()
         .await
-        .with_context(|| format!("could not reach {base} for OAuth discovery"))?;
-    match resp.status() {
-        StatusCode::NOT_FOUND => bail!(OAUTH_DISABLED),
-        s if !s.is_success() => bail!("OAuth discovery at {base} failed ({})", s.as_u16()),
-        _ => {}
+        .with_context(|| format!("could not reach {base} for OAuth discovery"))
+        .map_err(Failed)?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(Failed(refuse_redirect("discovery document", &url, &resp)));
     }
-    let meta: Metadata = resp
-        .json()
+    if status == StatusCode::NOT_FOUND {
+        return Err(NotEnabled(oauth_disabled("is missing")));
+    }
+    if !status.is_success() {
+        return Err(Failed(anyhow!(
+            "OAuth discovery at {base} failed ({})",
+            status.as_u16()
+        )));
+    }
+    // A server without OAuth that also serves the web app (the combined image's
+    // `WEB_ROOT`) answers every unknown path with the SPA's `index.html` and a
+    // `200` — so "not JSON" means "not enabled", just like a 404.
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("json") {
+        let got = if content_type.contains("html") {
+            "a web page".to_string()
+        } else if content_type.is_empty() {
+            "a document of no stated type".to_string()
+        } else {
+            format!("`{}`", sanitize(&content_type))
+        };
+        return Err(NotEnabled(oauth_disabled(&format!(
+            "is not there: the server answered with {got} instead"
+        ))));
+    }
+    let bytes = resp
+        .bytes()
         .await
-        .context("the server's OAuth metadata document is not valid JSON")?;
-    validate_metadata(base, &meta)?;
+        .with_context(|| format!("could not read the OAuth discovery document from {base}"))
+        .map_err(Failed)?;
+    let meta: Metadata = serde_json::from_slice(&bytes)
+        .map_err(|_| NotEnabled(oauth_disabled("is not valid OAuth metadata")))?;
+    validate_metadata(base, &meta).map_err(Failed)?;
     Ok(meta)
 }
 
@@ -140,7 +226,7 @@ pub fn check_same_origin(base_url: &str, endpoint: &str) -> Result<()> {
     if !matches!(url.scheme(), "http" | "https") || url.origin() != base.origin() {
         bail!(
             "the OAuth endpoint {endpoint} is not on {} — refusing to use it \
-             (run `tcglense login --oauth` again against this server)",
+             (run `tcglense login` again against this server)",
             base.origin().ascii_serialization()
         );
     }
@@ -171,6 +257,13 @@ pub async fn register(
         .send()
         .await
         .context("OAuth client registration request failed")?;
+    if resp.status().is_redirection() {
+        return Err(refuse_redirect(
+            "registration endpoint",
+            meta.registration_endpoint(),
+            &resp,
+        ));
+    }
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let err = OAuthErrorBody::read(resp).await;
@@ -244,7 +337,11 @@ pub enum TokenError {
     /// `invalid_grant` / `invalid_client`: the grant (or the client) is gone, or —
     /// on a refresh — another process may have rotated the token first.
     GrantGone(String),
-    /// Anything else (transport, a different OAuth error, a malformed body).
+    /// A definitive refusal that retrying the same request will not change: any
+    /// other `4xx` (a different OAuth error, the endpoint missing because OAuth was
+    /// turned off, a redirect).
+    Refused(anyhow::Error),
+    /// Possibly transient: transport, `429`, `5xx`, an unreadable success body.
     Other(anyhow::Error),
 }
 
@@ -252,7 +349,7 @@ impl std::fmt::Display for TokenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TokenError::GrantGone(why) => write!(f, "{why}"),
-            TokenError::Other(e) => write!(f, "{e:#}"),
+            TokenError::Refused(e) | TokenError::Other(e) => write!(f, "{e:#}"),
         }
     }
 }
@@ -317,18 +414,29 @@ async fn token_request(
         // never part of the message.
         .map_err(|e| TokenError::Other(anyhow!("OAuth token request failed: {e}")))?;
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(TokenError::Refused(refuse_redirect(
+            "token endpoint",
+            token_endpoint,
+            &resp,
+        )));
+    }
     if !status.is_success() {
         let err = OAuthErrorBody::read(resp).await;
+        if status == StatusCode::BAD_REQUEST
+            && matches!(err.error.as_str(), "invalid_grant" | "invalid_client")
+        {
+            return Err(TokenError::GrantGone(err.to_string()));
+        }
+        let e = anyhow!(
+            "the OAuth token endpoint refused the request ({}): {err}",
+            status.as_u16()
+        );
         return Err(
-            if status == StatusCode::BAD_REQUEST
-                && matches!(err.error.as_str(), "invalid_grant" | "invalid_client")
-            {
-                TokenError::GrantGone(err.to_string())
+            if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                TokenError::Refused(e)
             } else {
-                TokenError::Other(anyhow!(
-                    "the OAuth token endpoint refused the request ({}): {err}",
-                    status.as_u16()
-                ))
+                TokenError::Other(e)
             },
         );
     }
@@ -360,6 +468,13 @@ pub async fn revoke(
         .send()
         .await
         .map_err(|e| anyhow!("the revocation request failed: {e}"))?;
+    if resp.status().is_redirection() {
+        return Err(refuse_redirect(
+            "revocation endpoint",
+            revocation_endpoint,
+            &resp,
+        ));
+    }
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let err = OAuthErrorBody::read(resp).await;
@@ -393,6 +508,7 @@ pub fn auth_from_tokens(
         token_endpoint: token_endpoint.to_string(),
         revocation_endpoint: revocation_endpoint.to_string(),
         expires_at: tokens.expires_in.map(|s| now + s),
+        grant_gone: None,
     })
 }
 
@@ -401,18 +517,51 @@ pub fn needs_proactive_refresh(expires_at: Option<i64>, now: i64) -> bool {
     expires_at.is_some_and(|t| t - now <= EXPIRY_MARGIN_SECS)
 }
 
-/// The concurrent-refresh rule. Two `tcglense` processes sharing a config can
-/// both spend the same refresh token; the loser gets `invalid_grant` even though
-/// the grant is fine. So before treating a refresh token as dead (or spending
-/// it), compare it with what is on disk now: an OAuth credential there with a
-/// *different* refresh token means another process already rotated it — adopt
-/// that pair. Only when disk still holds the token that was presented (or holds
-/// no OAuth credential) is there nothing newer to use.
-pub fn newer_on_disk(presented_refresh: &str, on_disk: Option<&Auth>) -> Option<Auth> {
-    match on_disk {
-        Some(auth @ Auth::OAuth { refresh_token, .. }) if refresh_token != presented_refresh => {
-            Some(auth.clone())
-        }
+/// What the config on disk says about the grant this process holds.
+#[derive(Debug)]
+pub enum OnDisk {
+    /// Disk still holds this very grant and refresh token: nothing newer exists.
+    Unchanged,
+    /// Disk holds something else — the pair another process rotated, a newer
+    /// login (OAuth or not), an API key, or nothing (signed out). Whatever it is,
+    /// it is newer than what this process holds, so it wins.
+    Superseded(Option<Auth>),
+}
+
+/// The concurrent-update rule, applied before spending a refresh token, before
+/// concluding that a refused one means the grant is gone, and before persisting a
+/// rotated pair. Two `tcglense` processes sharing a config can both spend the same
+/// refresh token; the loser gets `invalid_grant` even though the grant is fine —
+/// and another process may have replaced the credential outright (`auth key`,
+/// `login`, `logout`). So compare with disk: unless it still holds the grant
+/// (`client_id`) *and* the refresh token this process presented, disk is newer —
+/// adopt it, never spend the stale token, never write over it.
+pub fn on_disk(presented_refresh: &str, client_id: &str, disk: Option<&Auth>) -> OnDisk {
+    match disk {
+        Some(Auth::OAuth {
+            refresh_token,
+            client_id: disk_client,
+            ..
+        }) if refresh_token == presented_refresh && disk_client == client_id => OnDisk::Unchanged,
+        other => OnDisk::Superseded(other.cloned()),
+    }
+}
+
+/// The origin (`scheme://host[:port]`) of a URL, if it parses.
+pub fn origin_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim_end_matches('/'))
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+}
+
+/// The origin an OAuth credential belongs to: the server that issued it. Its
+/// endpoints were checked against the base URL's origin at login, so this is the
+/// origin the CLI signed in against. `None` for a non-OAuth credential, or for a
+/// stored endpoint that doesn't parse (then it belongs nowhere).
+pub fn credential_origin(auth: &Auth) -> Option<String> {
+    match auth {
+        Auth::OAuth { token_endpoint, .. } => origin_of(token_endpoint),
         _ => None,
     }
 }
@@ -422,7 +571,7 @@ pub fn newer_on_disk(presented_refresh: &str, on_disk: Option<&Auth>) -> Option<
 pub fn grant_gone_message(why: &str) -> String {
     format!(
         "your OAuth sign-in is no longer valid ({why}) — it may have been revoked under \
-         Connected apps on your profile. Run `tcglense login --oauth` to sign in again."
+         Connected apps on your profile. Run `tcglense login` to sign in again."
     )
 }
 
@@ -497,6 +646,7 @@ mod tests {
             token_endpoint: "https://t.example/api/oauth/token".into(),
             revocation_endpoint: "https://t.example/api/oauth/revoke".into(),
             expires_at: None,
+            grant_gone: None,
         }
     }
 
@@ -640,12 +790,12 @@ mod tests {
     fn a_lost_refresh_race_adopts_the_pair_on_disk() {
         // Another process rotated: disk holds a different refresh token → adopt it.
         let disk = oauth("tcgo_new", "tcgr_new");
-        match newer_on_disk("tcgr_old", Some(&disk)) {
-            Some(Auth::OAuth {
+        match on_disk("tcgr_old", "tcgc_x", Some(&disk)) {
+            OnDisk::Superseded(Some(Auth::OAuth {
                 access_token,
                 refresh_token,
                 ..
-            }) => {
+            })) => {
                 assert_eq!(access_token, "tcgo_new");
                 assert_eq!(refresh_token, "tcgr_new");
             }
@@ -654,16 +804,48 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_token_still_on_disk_means_the_grant_is_gone() {
+    fn only_the_very_token_presented_on_disk_is_unchanged() {
         let disk = oauth("tcgo_old", "tcgr_old");
-        assert!(newer_on_disk("tcgr_old", Some(&disk)).is_none());
-        // Signed out elsewhere, or a different kind of credential: nothing to adopt.
-        assert!(newer_on_disk("tcgr_old", None).is_none());
+        assert!(matches!(
+            on_disk("tcgr_old", "tcgc_x", Some(&disk)),
+            OnDisk::Unchanged
+        ));
+        // Anything else on disk is newer than this process's grant and wins:
+        // signed out elsewhere, an API key stored over it, another client's grant.
+        assert!(matches!(
+            on_disk("tcgr_old", "tcgc_x", None),
+            OnDisk::Superseded(None)
+        ));
         let key = Auth::ApiKey {
             key: "tcgl_x".into(),
             scope: None,
         };
-        assert!(newer_on_disk("tcgr_old", Some(&key)).is_none());
+        assert!(matches!(
+            on_disk("tcgr_old", "tcgc_x", Some(&key)),
+            OnDisk::Superseded(Some(Auth::ApiKey { .. }))
+        ));
+        assert!(matches!(
+            on_disk("tcgr_old", "tcgc_other", Some(&disk)),
+            OnDisk::Superseded(Some(Auth::OAuth { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_credential_belongs_to_its_token_endpoints_origin() {
+        assert_eq!(
+            credential_origin(&oauth("a", "r")).as_deref(),
+            Some("https://t.example")
+        );
+        let key = Auth::ApiKey {
+            key: "tcgl_x".into(),
+            scope: None,
+        };
+        assert_eq!(credential_origin(&key), None);
+        assert_eq!(
+            origin_of("http://127.0.0.1:8080/").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(origin_of("not a url"), None);
     }
 
     #[test]
@@ -673,5 +855,137 @@ mod tests {
         );
         assert_eq!(e.to_string(), "invalid_grant: gone[2J");
         assert_eq!(OAuthErrorBody::parse("<html>").to_string(), "unknown_error");
+    }
+
+    fn http() -> reqwest::Client {
+        crate::client::ensure_crypto_provider();
+        protocol_client(reqwest::Client::builder()).unwrap()
+    }
+
+    async fn discover_against(
+        reply: impl Fn(&str) -> crate::test_support::Reply + Send + Sync + 'static,
+    ) -> (String, Result<Metadata, DiscoveryError>) {
+        use crate::test_support::stub;
+        let base_cell = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let cell = base_cell.clone();
+        let srv = stub(move |_| reply(&cell.lock().unwrap())).await;
+        *base_cell.lock().unwrap() = srv.base.clone();
+        let result = discover(&http(), &srv.base).await;
+        (srv.base, result)
+    }
+
+    #[tokio::test]
+    async fn discovery_tells_not_enabled_from_failing() {
+        use crate::test_support::Reply;
+        // OAuth on: a valid document for this origin.
+        let (_, ok) = discover_against(|base| {
+            let m = meta(base);
+            Reply::json(
+                200,
+                serde_json::json!({
+                    "issuer": m.issuer,
+                    "authorization_endpoint": m.authorization_endpoint,
+                    "token_endpoint": m.token_endpoint,
+                    "registration_endpoint": m.registration_endpoint,
+                    "revocation_endpoint": m.revocation_endpoint,
+                    "code_challenge_methods_supported": ["S256"],
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        ok.unwrap();
+        // Not enabled: a 404, the SPA's index.html with a 200, or a 2xx that is
+        // not OAuth metadata.
+        let html = |_: &str| Reply {
+            status: 200,
+            headers: vec![("Content-Type", "text/html; charset=utf-8".into())],
+            body: "<!doctype html><html></html>".into(),
+        };
+        for result in [
+            discover_against(|_| Reply::json(404, "")).await.1,
+            discover_against(html).await.1,
+            discover_against(|_| Reply::json(200, "[1,2]")).await.1,
+        ] {
+            match result {
+                Err(DiscoveryError::NotEnabled(m)) => {
+                    assert!(m.contains("OAuth is not enabled"), "{m}");
+                    assert!(m.contains("tcglense login --session"), "{m}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Failing, not "not enabled": a 5xx, a redirect, an unreachable server, a
+        // document for another issuer.
+        let redirect = |_: &str| Reply {
+            status: 308,
+            headers: vec![("Location", "https://elsewhere.example/x".into())],
+            body: String::new(),
+        };
+        let foreign = |_: &str| {
+            Reply::json(
+                200,
+                serde_json::json!({
+                    "issuer": "https://evil.example",
+                    "authorization_endpoint": "https://evil.example/a",
+                    "token_endpoint": "https://evil.example/t",
+                    "registration_endpoint": "https://evil.example/r",
+                    "revocation_endpoint": "https://evil.example/v",
+                })
+                .to_string(),
+            )
+        };
+        for (want, result) in [
+            (
+                "failed (500)",
+                discover_against(|_| Reply::json(500, "{}")).await.1,
+            ),
+            ("redirect", discover_against(redirect).await.1),
+            ("does not match", discover_against(foreign).await.1),
+            (
+                "could not reach",
+                discover(&http(), "http://127.0.0.1:1").await,
+            ),
+        ] {
+            match result {
+                Err(DiscoveryError::Failed(e)) => {
+                    let e = format!("{e:#}");
+                    assert!(e.contains(want), "{want}: {e}");
+                }
+                other => panic!("{want}: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_and_registration_refuse_redirects() {
+        use crate::test_support::{Reply, stub};
+        let elsewhere = stub(|_| Reply::json(200, r#"{"client_id":"tcgc_x"}"#)).await;
+        let target = format!("{}/x", elsewhere.base);
+        let srv = stub(move |_| Reply {
+            status: 307,
+            headers: vec![("Location", target.clone())],
+            body: String::new(),
+        })
+        .await;
+        let err = revoke(
+            &http(),
+            &format!("{}/api/oauth/revoke", srv.base),
+            "c",
+            "tcgr_x",
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("redirect"), "{err:#}");
+        let err = register(
+            &http(),
+            &meta(&srv.base),
+            "cli",
+            "http://127.0.0.1/callback",
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("redirect"), "{err:#}");
+        assert!(elsewhere.requests().is_empty());
     }
 }
