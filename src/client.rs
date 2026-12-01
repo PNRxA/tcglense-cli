@@ -783,7 +783,8 @@ async fn decode_json<T: DeserializeOwned>(resp: reqwest::Response, kind: CredKin
     })
 }
 
-/// Turn a non-2xx response into a friendly error, parsing `{ "error": string }`.
+/// Turn a non-2xx response into a friendly error, parsing
+/// `{ "error": string, "code"?: string }`.
 async fn expect_success(resp: reqwest::Response, kind: CredKind) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
@@ -795,33 +796,65 @@ async fn expect_success(resp: reqwest::Response, kind: CredKind) -> Result<reqwe
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let body = resp.text().await.unwrap_or_default();
-    let message = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-        .unwrap_or_else(|| {
-            if body.trim().is_empty() {
-                status
-                    .canonical_reason()
-                    .unwrap_or("request failed")
-                    .to_string()
-            } else {
-                body.chars().take(300).collect()
-            }
-        });
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+    let field = |name: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(name).and_then(|e| e.as_str()).map(String::from))
+    };
+    // `code`: the server's machine-readable reason, absent from older servers.
+    let code = field("code");
+    let message = field("error").unwrap_or_else(|| {
+        if body.trim().is_empty() {
+            status
+                .canonical_reason()
+                .unwrap_or("request failed")
+                .to_string()
+        } else {
+            body.chars().take(300).collect()
+        }
+    });
 
     if status == StatusCode::TOO_MANY_REQUESTS
         && let Some(s) = &retry_after
     {
         return Err(anyhow!("rate limited (429): {message}; retry after {s}s"));
     }
-    let hint = failure_hint(status, kind, &message);
+    let hint = failure_hint(status, kind, code.as_deref(), &message);
     Err(anyhow!("{} ({}){}", message, status.as_u16(), hint))
+}
+
+/// Why the server refused a credential with a `403`, as far as the CLI can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// A read-only API key or OAuth grant attempted a write.
+    ReadOnly,
+    /// A delegated credential (API key or OAuth token) hit a session-only route.
+    SessionOnly,
+}
+
+/// The refusal reason: the server's machine-readable `code` when it sends one we
+/// know, otherwise (an older server, or a code this CLI predates) the English
+/// wording of its message.
+fn refusal(code: Option<&str>, message: &str) -> Option<Refusal> {
+    match code {
+        Some("read_only_credential") => Some(Refusal::ReadOnly),
+        Some("session_required") => Some(Refusal::SessionOnly),
+        _ if message.contains("read-only access") => Some(Refusal::ReadOnly),
+        _ if message.contains("cannot use this route") => Some(Refusal::SessionOnly),
+        _ => None,
+    }
 }
 
 /// The hint appended to an error: what the user can do about it, given the
 /// credential the request was sent with and — for a `403` under an OAuth grant —
-/// what the server said (a read-only grant writing vs. a session-only route).
-fn failure_hint(status: StatusCode, kind: CredKind, message: &str) -> &'static str {
+/// why the server refused it (a read-only grant writing vs. a session-only route).
+fn failure_hint(
+    status: StatusCode,
+    kind: CredKind,
+    code: Option<&str>,
+    message: &str,
+) -> &'static str {
     let oauth = matches!(kind, CredKind::OAuthRead | CredKind::OAuthWrite);
     match status {
         StatusCode::UNAUTHORIZED if oauth => {
@@ -830,14 +863,16 @@ fn failure_hint(status: StatusCode, kind: CredKind, message: &str) -> &'static s
         StatusCode::UNAUTHORIZED => {
             " (not authenticated — run `tcglense login` or `tcglense auth key <tcgl_…>`)"
         }
-        StatusCode::FORBIDDEN if oauth && message.contains("read-only access") => {
-            " (this OAuth sign-in is read-only: run `tcglense login` to grant write access)"
-        }
-        StatusCode::FORBIDDEN if oauth && message.contains("cannot use this route") => {
-            " (an OAuth sign-in can't do this: it needs a full session — run `tcglense login --session`)"
-        }
-        // Some other refusal (signups closed, …): not about the credential.
-        StatusCode::FORBIDDEN if oauth => "",
+        StatusCode::FORBIDDEN if oauth => match refusal(code, message) {
+            Some(Refusal::ReadOnly) => {
+                " (this OAuth sign-in is read-only: run `tcglense login` to grant write access)"
+            }
+            Some(Refusal::SessionOnly) => {
+                " (an OAuth sign-in can't do this: it needs a full session — run `tcglense login --session`)"
+            }
+            // Some other refusal (signups closed, …): not about the credential.
+            None => "",
+        },
         StatusCode::FORBIDDEN => {
             " (forbidden — the credential lacks the required scope; writes need a read_write key, and key management needs `tcglense login --session`)"
         }
@@ -1334,23 +1369,89 @@ mod tests {
         let f = StatusCode::FORBIDDEN;
         let u = StatusCode::UNAUTHORIZED;
         for kind in [CredKind::OAuthRead, CredKind::OAuthWrite] {
-            assert!(failure_hint(f, kind, ro).contains("read-only"));
-            assert!(failure_hint(f, kind, session).contains("tcglense login --session"));
-            assert_eq!(failure_hint(f, kind, "signups are closed"), "");
-            assert!(failure_hint(u, kind, "x").contains("OAuth sign-in was not accepted"));
+            // No `code` (an older server): the message's wording decides.
+            assert!(failure_hint(f, kind, None, ro).contains("read-only"));
+            assert!(failure_hint(f, kind, None, session).contains("tcglense login --session"));
+            assert_eq!(failure_hint(f, kind, None, "signups are closed"), "");
+            assert!(failure_hint(u, kind, None, "x").contains("OAuth sign-in was not accepted"));
         }
         for kind in [CredKind::None, CredKind::Session, CredKind::ApiKey] {
-            assert!(failure_hint(u, kind, "x").contains("not authenticated"));
-            assert!(failure_hint(f, kind, "x").contains("read_write key"));
+            assert!(failure_hint(u, kind, None, "x").contains("not authenticated"));
+            assert!(failure_hint(f, kind, None, "x").contains("read_write key"));
         }
         assert_eq!(
-            failure_hint(StatusCode::NOT_FOUND, CredKind::OAuthRead, "x"),
+            failure_hint(StatusCode::NOT_FOUND, CredKind::OAuthRead, None, "x"),
             ""
         );
         assert_eq!(
-            failure_hint(StatusCode::TOO_MANY_REQUESTS, CredKind::None, "x"),
+            failure_hint(StatusCode::TOO_MANY_REQUESTS, CredKind::None, None, "x"),
             " (rate limited)"
         );
+    }
+
+    #[test]
+    fn a_known_code_decides_the_hint_over_the_message() {
+        let f = StatusCode::FORBIDDEN;
+        let ro = Some("read_only_credential");
+        let session = Some("session_required");
+        // Wording that matches neither text heuristic — or the *other* one.
+        let neutral = "forbidden";
+        let ro_text = "this app was granted read-only access";
+        let session_text = "an app's oauth access token cannot use this route";
+        for kind in [CredKind::OAuthRead, CredKind::OAuthWrite] {
+            for message in [neutral, session_text] {
+                let hint = failure_hint(f, kind, ro, message);
+                assert!(hint.contains("OAuth sign-in is read-only"), "{hint}");
+            }
+            for message in [neutral, ro_text] {
+                let hint = failure_hint(f, kind, session, message);
+                assert!(hint.contains("tcglense login --session"), "{hint}");
+                assert!(!hint.contains("read-only"), "{hint}");
+            }
+        }
+        // An API key's 403 hint already covers both reasons (a read_write key for
+        // writes, a session for key management); a code keeps it.
+        for kind in [CredKind::ApiKey, CredKind::Session, CredKind::None] {
+            for code in [ro, session] {
+                let hint = failure_hint(f, kind, code, neutral);
+                assert!(hint.contains("read_write key"), "{hint}");
+                assert!(!hint.contains("OAuth"), "{hint}");
+            }
+        }
+        // An unrecognised code never yields a wrong hint: the message decides.
+        let unknown = Some("some_future_reason");
+        for kind in [CredKind::OAuthRead, CredKind::OAuthWrite] {
+            assert_eq!(failure_hint(f, kind, unknown, neutral), "");
+            assert!(failure_hint(f, kind, unknown, ro_text).contains("read-only"));
+            assert!(failure_hint(f, kind, unknown, session_text).contains("--session"));
+        }
+        assert!(failure_hint(f, CredKind::ApiKey, unknown, neutral).contains("read_write key"));
+        // A code on another status changes nothing.
+        assert_eq!(
+            failure_hint(StatusCode::NOT_FOUND, CredKind::OAuthRead, session, neutral),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn a_403_bodys_code_reaches_the_hint() {
+        let srv = stub(|_| {
+            Reply::json(
+                403,
+                r#"{"error":"not allowed here","code":"session_required"}"#,
+            )
+        })
+        .await;
+        let path = temp_config("code403");
+        let client = new_client(&srv.base, grant(&srv.base, "tcgo_a", "tcgr_a"), &path);
+        let err = client
+            .get_json::<serde_json::Value>("/api/x", &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("not allowed here (403)"), "{err}");
+        assert!(err.contains("tcglense login --session"), "{err}");
+        cleanup(&path);
     }
 
     #[test]
