@@ -1,6 +1,6 @@
 //! Wish-list commands: the collection's "want" twin. Rides the same shared holdings
-//! engine, minus import/sync/export/movers/value-history (a wish list has nothing to
-//! import and no value chart). It keeps its own public-sharing visibility, which —
+//! engine, minus import/sync/export/movers/value-history/value-change (a wish list has
+//! nothing to import and no value chart). It keeps its own public-sharing visibility, which —
 //! unlike the collection's — has no value-chart/movers toggles.
 
 use std::path::PathBuf;
@@ -48,6 +48,21 @@ pub enum WishlistCommand {
         qty: i64,
         #[arg(long, default_value_t = 0)]
         foil: i64,
+    },
+    /// Change the wanted counts for a card by signed deltas, atomically.
+    ///
+    /// The server applies the change in one step (`--qty -1` takes one copy off),
+    /// so it never races another edit the way `add` can. Removals stop at zero, and
+    /// both counts reaching zero removes the card. Needs a server with the adjust
+    /// route; `add` / `set` work against older ones.
+    Adjust {
+        card_id: String,
+        /// Change to the regular count, e.g. `2` or `-1`.
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        qty: i32,
+        /// Change to the foil count, e.g. `1` or `-1`.
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        foil: i32,
     },
     /// Remove a card from the wish list.
     Remove { card_id: String },
@@ -162,6 +177,9 @@ pub async fn run(ctx: &Ctx, args: WishlistArgs) -> Result<()> {
         WishlistCommand::Add { card_id, qty, foil } => {
             holdings::add(ctx, &s, &card_id, qty, foil).await
         }
+        WishlistCommand::Adjust { card_id, qty, foil } => {
+            holdings::adjust(ctx, &s, &card_id, qty, foil).await
+        }
         WishlistCommand::Remove { card_id } => holdings::set(ctx, &s, &card_id, 0, 0).await,
         WishlistCommand::Summary { set, related } => {
             holdings::summary(ctx, &s, set, related, None).await
@@ -229,4 +247,26 @@ async fn visibility(ctx: &Ctx, s: &Surface, cmd: WishlistVisibilityCommand) -> R
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn adjust_takes_negative_deltas() {
+        let argv = [
+            "tcglense", "wishlist", "mtg", "adjust", "abc", "--qty", "-2",
+        ];
+        let cli = Cli::try_parse_from(argv).unwrap();
+        match cli.command {
+            Some(Command::Wishlist(WishlistArgs {
+                command: WishlistCommand::Adjust { card_id, qty, foil },
+                ..
+            })) => assert_eq!((card_id.as_str(), qty, foil), ("abc", -2, 0)),
+            other => panic!("{other:?}"),
+        }
+    }
 }

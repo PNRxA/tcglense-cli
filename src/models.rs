@@ -655,6 +655,19 @@ pub struct SecretLairDropRelease {
     pub released_at: String,
     #[serde(default)]
     pub products: Vec<Product>,
+    /// The drop's *usual* online sale schedule — a convention, not a promise.
+    /// `null` (or absent, on older servers) when the drop has no known sale.
+    #[serde(default)]
+    pub sale: Option<SecretLairSale>,
+}
+
+/// A Secret Lair drop's usual online sale schedule, as UTC instants (RFC 3339).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretLairSale {
+    /// When the pre-queue usually opens — an hour before the sale.
+    pub queue_opens_at: String,
+    /// When the sale usually goes live.
+    pub starts_at: String,
 }
 
 /// The release calendar for a window: the sets releasing in it (each with what it
@@ -890,6 +903,53 @@ pub struct CollectionMovers {
     pub three_year: CollectionMoverList,
     pub all_time: CollectionMoverList,
     pub sealed: CollectionSealedMovers,
+}
+
+/// One holding kind's (or the rolled-up basket's) value at the latest capture and
+/// its movement over a window. Every field is `null` when nothing of that kind is
+/// held or nothing held has captured price history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ValueChange {
+    /// The date (`YYYY-MM-DD`) the figures are measured to.
+    #[serde(default)]
+    pub as_of: Option<String>,
+    /// Total USD value at `as_of`, 2-dp string.
+    #[serde(default)]
+    pub value_usd: Option<String>,
+    /// What today's basket was worth at the window's baseline, 2-dp string.
+    #[serde(default)]
+    pub previous_usd: Option<String>,
+    /// Signed 2-dp USD movement (`"-3.50"` for a loss). `null` when nothing held
+    /// has a baseline price, even if `value_usd` is set.
+    #[serde(default)]
+    pub change_usd: Option<String>,
+    /// `change_usd / previous_usd × 100`; `null` when `change_usd` is, or the
+    /// baseline is 0.
+    #[serde(default)]
+    pub change_pct: Option<f64>,
+}
+
+impl ValueChange {
+    /// No figure at all: nothing of this kind held, or no captured history.
+    pub fn is_empty(&self) -> bool {
+        self.as_of.is_none()
+            && self.value_usd.is_none()
+            && self.previous_usd.is_none()
+            && self.change_usd.is_none()
+            && self.change_pct.is_none()
+    }
+}
+
+/// The collection's movement over one window, per holding kind and rolled up. Each
+/// kind is anchored to its own newest snapshot (`as_of`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionValueChange {
+    /// The window the figures cover, as its wire token (`week`, `all_time`, …).
+    pub window: String,
+    pub cards: ValueChange,
+    pub sealed: ValueChange,
+    /// Cards + sealed rolled together; its `as_of` is the later of the two.
+    pub total: ValueChange,
 }
 
 // Sealed-product holdings ----------------------------------------------------

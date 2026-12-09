@@ -61,6 +61,8 @@ GET /api/collection/{game}/sets/{code}/subtypes ?q
 GET /api/collection/{game}/summary
 GET /api/collection/{game}/summary ?include_related
 GET /api/collection/{game}/summary ?set
+GET /api/collection/{game}/value-change
+GET /api/collection/{game}/value-change ?window
 GET /api/collection/{game}/value-history
 GET /api/collection/{game}/value-history ?range
 GET /api/collection/{game}/visibility
@@ -395,6 +397,9 @@ POST /api/auth/api-keys
 POST /api/auth/api-keys +expires_in_days
 POST /api/auth/api-keys +name
 POST /api/auth/api-keys +scope
+POST /api/collection/{game}/cards/{id}/adjust
+POST /api/collection/{game}/cards/{id}/adjust +foil_quantity_delta
+POST /api/collection/{game}/cards/{id}/adjust +quantity_delta
 POST /api/collection/{game}/import
 POST /api/collection/{game}/import +mode
 POST /api/collection/{game}/import +provider
@@ -458,6 +463,9 @@ POST /api/u/{handle}/wishlist/{game}/owned
 POST /api/u/{handle}/wishlist/{game}/owned +ids
 POST /api/u/{handle}/{game}/owned
 POST /api/u/{handle}/{game}/owned +ids
+POST /api/wishlist/{game}/cards/{id}/adjust
+POST /api/wishlist/{game}/cards/{id}/adjust +foil_quantity_delta
+POST /api/wishlist/{game}/cards/{id}/adjust +quantity_delta
 POST /api/wishlist/{game}/counts
 POST /api/wishlist/{game}/counts +ids
 POST /api/wishlist/{game}/products/counts

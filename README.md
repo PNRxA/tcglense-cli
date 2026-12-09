@@ -242,16 +242,19 @@ tcglense collection mtg list --min-copies 4 --finish regular   # playsets you ow
 tcglense collection mtg breakdown                    # value by rarity/colour/type/finish + top ten
 tcglense collection mtg set <card-id> --qty 4 --foil 1
 tcglense collection mtg add <card-id> --qty 1
+tcglense collection mtg adjust <card-id> --qty -1 --foil 1   # atomic signed change, server-side
 tcglense collection mtg import --provider archidekt --source <url> --mode merge
 tcglense collection mtg import-text list.txt --mode merge   # or pipe a paste on stdin
 tcglense collection mtg export --format archidekt -o backup.csv
 tcglense collection mtg export-cards -q 'is:foil' -o foils.txt
 tcglense collection mtg movers --window week
+tcglense collection mtg value-change --window month  # cards / sealed / total: value, baseline, change
 tcglense collection mtg sets --bulk-max 200          # split bulk at $2/card instead of $1
 tcglense collection mtg products list
 
 # Wish list (mirrors the collection card ops)
 tcglense wishlist mtg set <card-id> --qty 1
+tcglense wishlist mtg adjust <card-id> --qty -1       # want one fewer copy
 tcglense wishlist mtg export-cards -o shopping-list.txt
 tcglense wishlist mtg buy-list --set blb             # bulk-buy rows with TCGplayer product ids
 tcglense wishlist mtg buy-list --json                # unfiltered: the whole list, sealed included

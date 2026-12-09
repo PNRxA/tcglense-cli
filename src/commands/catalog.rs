@@ -454,16 +454,36 @@ pub async fn releases(ctx: &Ctx, args: ReleasesArgs) -> Result<()> {
 
     if !r.secret_lair_drops.is_empty() {
         println!("\n== Secret Lair drops ==");
-        let mut t = table(&["Date", "Title", "Slug", "Products"]);
+        let mut t = table(&[
+            "Date",
+            "Title",
+            "Slug",
+            "Products",
+            "Usual queue opens",
+            "Usual sale starts",
+        ]);
         for d in &r.secret_lair_drops {
+            let (queue, start) = match &d.sale {
+                Some(sale) => (
+                    sale_time(&sale.queue_opens_at, &d.released_at),
+                    sale_time(&sale.starts_at, &d.released_at),
+                ),
+                None => ("—".to_string(), "—".to_string()),
+            };
             t.add_row(vec![
                 d.released_at.clone(),
                 output::truncate(&d.title, 44),
                 d.slug.clone(),
                 d.products.len().to_string(),
+                queue,
+                start,
             ]);
         }
         println!("{t}");
+        if r.secret_lair_drops.iter().any(|d| d.sale.is_some()) {
+            ctx.printer
+                .note("Sale times are the usual schedule — a convention, not a promise.");
+        }
     }
     ctx.printer.note(format!(
         "\n{} set(s) · {} Secret Lair drop(s).",
@@ -471,6 +491,22 @@ pub async fn releases(ctx: &Ctx, args: ReleasesArgs) -> Result<()> {
         r.secret_lair_drops.len()
     ));
     Ok(())
+}
+
+/// An RFC 3339 UTC instant (`2026-11-09T16:00:00Z`) as `16:00 UTC` when it falls
+/// on the drop's `day` (the row already shows that date), else as
+/// `2026-11-09 16:00 UTC`; anything else is shown as given.
+fn sale_time(instant: &str, day: &str) -> String {
+    let b = instant.as_bytes();
+    if instant.len() == 20 && b[10] == b'T' && instant.ends_with(":00Z") {
+        if &instant[..10] == day {
+            format!("{} UTC", &instant[11..16])
+        } else {
+            format!("{} {} UTC", &instant[..10], &instant[11..16])
+        }
+    } else {
+        instant.to_string()
+    }
 }
 
 pub async fn set(ctx: &Ctx, args: SetArgs) -> Result<()> {
@@ -1446,7 +1482,48 @@ struct ScanResponseLocal {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_hex;
+    use super::{decode_hex, sale_time};
+    use crate::models::SecretLairDropRelease;
+
+    #[test]
+    fn sale_time_reads_as_a_utc_clock_time() {
+        // On the drop's own day only the clock time is new information.
+        assert_eq!(sale_time("2026-11-09T16:00:00Z", "2026-11-09"), "16:00 UTC");
+        assert_eq!(
+            sale_time("2026-11-08T16:00:00Z", "2026-11-09"),
+            "2026-11-08 16:00 UTC"
+        );
+        // Seconds, fractions or an offset are shown verbatim rather than mangled.
+        assert_eq!(
+            sale_time("2026-11-09T16:00:30Z", "2026-11-09"),
+            "2026-11-09T16:00:30Z"
+        );
+        assert_eq!(
+            sale_time("2026-11-09T08:00:00-08:00", "2026-11-09"),
+            "2026-11-09T08:00:00-08:00"
+        );
+    }
+
+    #[test]
+    fn a_drop_decodes_with_a_null_or_missing_sale() {
+        let base = serde_json::json!({
+            "slug": "x", "title": "X", "set_code": "sld", "released_at": "2026-11-09"
+        });
+        let d: SecretLairDropRelease = serde_json::from_value(base.clone()).unwrap();
+        assert!(d.sale.is_none());
+        let mut null = base.clone();
+        null["sale"] = serde_json::Value::Null;
+        let d: SecretLairDropRelease = serde_json::from_value(null).unwrap();
+        assert!(d.sale.is_none());
+        let mut with = base;
+        with["sale"] = serde_json::json!({
+            "queue_opens_at": "2026-11-09T16:00:00Z", "starts_at": "2026-11-09T17:00:00Z"
+        });
+        let d: SecretLairDropRelease = serde_json::from_value(with).unwrap();
+        let sale = d.sale.unwrap();
+        assert_eq!(sale.queue_opens_at, "2026-11-09T16:00:00Z");
+        assert_eq!(sale.starts_at, "2026-11-09T17:00:00Z");
+    }
 
     #[test]
     fn decode_hex_parses_and_ignores_whitespace() {
