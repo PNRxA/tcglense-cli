@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::{CardExportFormat, Ctx, push_flag, push_opt};
@@ -210,6 +210,49 @@ pub async fn add(ctx: &Ctx, s: &Surface, card_id: &str, qty: i64, foil: i64) -> 
         current.foil_quantity + foil,
     )
     .await
+}
+
+/// Change a card's held counts **by** signed deltas, atomically, server-side
+/// (`POST {base}/cards/{id}/adjust`). Unlike [`add`] there is no read-then-write
+/// race; a removal saturates at zero and both counts reaching zero removes the
+/// card. Servers that predate the route answer `404`/`405`.
+pub async fn adjust(
+    ctx: &Ctx,
+    s: &Surface,
+    card_id: &str,
+    qty_delta: i32,
+    foil_delta: i32,
+) -> Result<()> {
+    let body = adjust_body(qty_delta, foil_delta)?;
+    let path = format!("{}/cards/{}/adjust", s.base, card_id);
+    let q: CollectionQuantities = ctx.client.post_json(&path, body).await?;
+    if ctx.printer.json {
+        ctx.printer.json(&q)?;
+    } else if q.quantity == 0 && q.foil_quantity == 0 {
+        ctx.printer.note("Removed.");
+    } else {
+        ctx.printer.note(format!(
+            "Now {} regular / {} foil.",
+            q.quantity, q.foil_quantity
+        ));
+    }
+    Ok(())
+}
+
+/// The adjust request body, refusing a no-op client-side (the server would `422`
+/// it). A zero delta is left out — the API defaults it to `0`.
+fn adjust_body(qty_delta: i32, foil_delta: i32) -> Result<serde_json::Value> {
+    if qty_delta == 0 && foil_delta == 0 {
+        bail!("nothing to adjust: give a non-zero --qty and/or --foil (e.g. --qty -1)");
+    }
+    let mut body = serde_json::Map::new();
+    if qty_delta != 0 {
+        body.insert("quantity_delta".into(), qty_delta.into());
+    }
+    if foil_delta != 0 {
+        body.insert("foil_quantity_delta".into(), foil_delta.into());
+    }
+    Ok(serde_json::Value::Object(body))
 }
 
 /// `bulk_max` is the per-unit price cutoff (USD cents) that splits the bulk
@@ -583,6 +626,28 @@ mod tests {
                 ("finish", "foil".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn adjust_body_sends_only_the_non_zero_deltas() {
+        assert_eq!(
+            adjust_body(-1, 0).unwrap(),
+            serde_json::json!({ "quantity_delta": -1 })
+        );
+        assert_eq!(
+            adjust_body(0, 2).unwrap(),
+            serde_json::json!({ "foil_quantity_delta": 2 })
+        );
+        assert_eq!(
+            adjust_body(3, -1).unwrap(),
+            serde_json::json!({ "quantity_delta": 3, "foil_quantity_delta": -1 })
+        );
+    }
+
+    #[test]
+    fn adjust_body_refuses_a_no_op() {
+        let err = adjust_body(0, 0).unwrap_err().to_string();
+        assert!(err.contains("nothing to adjust"), "{err}");
     }
 
     #[test]
