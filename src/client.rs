@@ -726,13 +726,14 @@ impl Client {
                 if let Some(origin) = bound_elsewhere(Some(oauth_auth), &self.base_url) {
                     warning = Some(format!(
                         "this OAuth sign-in belongs to {origin}, so it was not revoked from \
-                         here — remove it under Connected apps on your profile page at {origin}"
+                         here — remove it under Connected apps on the API & apps page at \
+                         {origin}"
                     ));
                 } else if let Err(e) = self.revoke_oauth(oauth_auth).await {
                     warning = Some(format!(
                         "could not revoke the OAuth grant on the server ({e:#}); it may \
-                         remain until it expires — remove it under Connected apps on your \
-                         profile page"
+                         remain until it expires — remove it under Connected apps on the \
+                         API & apps page"
                     ));
                 }
             }

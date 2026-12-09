@@ -328,7 +328,7 @@ fn sanitize(s: &str) -> String {
 }
 
 /// A best-effort label for the device, shown on the browser consent screen (and,
-/// for an OAuth sign-in, under "Connected apps" on the profile).
+/// for an OAuth sign-in, under "Connected apps" on the API & apps page).
 pub fn client_label() -> String {
     let host = std::env::var("HOSTNAME")
         .ok()

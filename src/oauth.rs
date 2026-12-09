@@ -571,7 +571,7 @@ pub fn credential_origin(auth: &Auth) -> Option<String> {
 pub fn grant_gone_message(why: &str) -> String {
     format!(
         "your OAuth sign-in is no longer valid ({why}) — it may have been revoked under \
-         Connected apps on your profile. Run `tcglense login` to sign in again."
+         Connected apps on the API & apps page. Run `tcglense login` to sign in again."
     )
 }
 

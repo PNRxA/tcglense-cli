@@ -95,7 +95,7 @@ The CLI supports every credential the API offers:
 
 | Model | How | Notes |
 |-------|-----|-------|
-| **OAuth** (the default browser sign-in) | `tcglense login` | The standard OAuth 2.1 flow (discovery, dynamic client registration, PKCE S256) against the server's authorization server. You approve the CLI on the site's consent page — the password is entered on the website, never in the terminal — optionally as read-only, and it gets a scoped, revocable grant that is listed under **Connected apps** on your profile. Works on every route an API key works on; a read-only grant gets `403` on writes, and the session-only commands (`api-keys …`) refuse it. Refreshes itself (tokens rotate on every refresh). On a server without OAuth, `tcglense login` falls back to the full-session sign-in. |
+| **OAuth** (the default browser sign-in) | `tcglense login` | The standard OAuth 2.1 flow (discovery, dynamic client registration, PKCE S256) against the server's authorization server. You approve the CLI on the site's consent page — the password is entered on the website, never in the terminal — optionally as read-only, and it gets a scoped, revocable grant that is listed under **Connected apps** on the **API & apps** page (account menu → API & apps). Works on every route an API key works on; a read-only grant gets `403` on writes, and the session-only commands (`api-keys …`) refuse it. Refreshes itself (tokens rotate on every refresh). On a server without OAuth, `tcglense login` falls back to the full-session sign-in. |
 | **Web session** (full-session browser sign-in) | `tcglense login --session` | Opens your browser to the TCGLense sign-in page and captures the result on a temporary `127.0.0.1` loopback listener (the OAuth 2.0 native-app flow, RFC 8252, with PKCE). Stores a short-lived access token **and** the opaque refresh token; the CLI silently refreshes on expiry. This is the full-access credential: the only one that can manage API keys. |
 | **API key** (`tcgl_…`) | `tcglense auth key tcgl_…` | Programmatic, per-user; scoped `read` or `read_write`. A read-only key gets `403` on writes. Mint one with `tcglense api-keys create` (signed in with `--session`). Best for headless/CI where no browser is available. |
 
@@ -132,9 +132,9 @@ with an API key instead.
 
 - You choose read-only or read-and-modify on the consent page (`--read-only` asks
   for read-only up front; the page can also narrow a read-and-modify request), the
-  grant shows up under *Connected apps* on your profile, and revoking it there signs
-  the CLI out without touching your other sessions. `tcglense status` reports it as
-  `OAuth, read-only` or `OAuth, read and modify`.
+  grant shows up under *Connected apps* on the *API & apps* page, and revoking it
+  there signs the CLI out without touching your other sessions. `tcglense status`
+  reports it as `OAuth, read-only` or `OAuth, read and modify`.
 - **What needs `--session`.** The server refuses delegated credentials (OAuth grants
   and API keys) with a `403` on its session-only routes. Of the routes the CLI
   calls, that is API-key management (`tcglense api-keys list | create | revoke`);
@@ -175,7 +175,7 @@ with an API key instead.
 - `tcglense logout` revokes the grant on the server (it disappears from *Connected
   apps*) and then clears it locally. If the server can't be reached, the local
   credential is still cleared and a warning says the grant may remain — remove it
-  from your profile page. Signing in again (either flow) or storing an API key with
+  from the API & apps page. Signing in again (either flow) or storing an API key with
   `tcglense auth key` revokes the previous OAuth grant once the new credential is
   stored, so repeated logins don't pile up connected apps.
 - **Downgrading.** A config holding an OAuth sign-in can't be read by releases

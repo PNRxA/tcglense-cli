@@ -23,7 +23,7 @@ pub const DEFAULT_BASE_URL: &str = "https://tcglense.com";
 /// - `api_key` — a `tcgl_` programmatic key.
 /// - `oauth` — a delegated OAuth 2.1 grant (`tcglense login`, the default): a `tcgo_`
 ///   access token plus a rotating `tcgr_` refresh token, scoped `read` or
-///   `read write`, revocable from the profile's "Connected apps". See
+///   `read write`, revocable from "Connected apps" on the API & apps page. See
 ///   [`crate::oauth`].
 ///
 /// `Debug` is hand-written so a stray `{:?}` can never print a secret.
