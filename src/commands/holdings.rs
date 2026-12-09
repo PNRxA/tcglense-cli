@@ -229,7 +229,8 @@ pub async fn adjust(
     if ctx.printer.json {
         ctx.printer.json(&q)?;
     } else if q.quantity == 0 && q.foil_quantity == 0 {
-        ctx.printer.note("Removed.");
+        // 0/0 means removed, or never held: don't claim a removal.
+        ctx.printer.note("Now 0 regular / 0 foil (not held).");
     } else {
         ctx.printer.note(format!(
             "Now {} regular / {} foil.",

@@ -464,7 +464,10 @@ pub async fn releases(ctx: &Ctx, args: ReleasesArgs) -> Result<()> {
         ]);
         for d in &r.secret_lair_drops {
             let (queue, start) = match &d.sale {
-                Some(sale) => (sale_time(&sale.queue_opens_at), sale_time(&sale.starts_at)),
+                Some(sale) => (
+                    sale_time(&sale.queue_opens_at, &d.released_at),
+                    sale_time(&sale.starts_at, &d.released_at),
+                ),
                 None => ("—".to_string(), "—".to_string()),
             };
             t.add_row(vec![
@@ -490,12 +493,17 @@ pub async fn releases(ctx: &Ctx, args: ReleasesArgs) -> Result<()> {
     Ok(())
 }
 
-/// An RFC 3339 UTC instant (`2026-11-09T16:00:00Z`) as `2026-11-09 16:00 UTC`;
-/// anything else is shown as given.
-fn sale_time(instant: &str) -> String {
+/// An RFC 3339 UTC instant (`2026-11-09T16:00:00Z`) as `16:00 UTC` when it falls
+/// on the drop's `day` (the row already shows that date), else as
+/// `2026-11-09 16:00 UTC`; anything else is shown as given.
+fn sale_time(instant: &str, day: &str) -> String {
     let b = instant.as_bytes();
     if instant.len() == 20 && b[10] == b'T' && instant.ends_with(":00Z") {
-        format!("{} {} UTC", &instant[..10], &instant[11..16])
+        if &instant[..10] == day {
+            format!("{} UTC", &instant[11..16])
+        } else {
+            format!("{} {} UTC", &instant[..10], &instant[11..16])
+        }
     } else {
         instant.to_string()
     }
@@ -1479,11 +1487,19 @@ mod tests {
 
     #[test]
     fn sale_time_reads_as_a_utc_clock_time() {
-        assert_eq!(sale_time("2026-11-09T16:00:00Z"), "2026-11-09 16:00 UTC");
-        // Seconds, fractions or an offset are shown verbatim rather than mangled.
-        assert_eq!(sale_time("2026-11-09T16:00:30Z"), "2026-11-09T16:00:30Z");
+        // On the drop's own day only the clock time is new information.
+        assert_eq!(sale_time("2026-11-09T16:00:00Z", "2026-11-09"), "16:00 UTC");
         assert_eq!(
-            sale_time("2026-11-09T08:00:00-08:00"),
+            sale_time("2026-11-08T16:00:00Z", "2026-11-09"),
+            "2026-11-08 16:00 UTC"
+        );
+        // Seconds, fractions or an offset are shown verbatim rather than mangled.
+        assert_eq!(
+            sale_time("2026-11-09T16:00:30Z", "2026-11-09"),
+            "2026-11-09T16:00:30Z"
+        );
+        assert_eq!(
+            sale_time("2026-11-09T08:00:00-08:00", "2026-11-09"),
             "2026-11-09T08:00:00-08:00"
         );
     }

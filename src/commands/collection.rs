@@ -398,20 +398,29 @@ fn signed_usd(v: &Option<String>) -> String {
     let Some(raw) = v.as_deref() else {
         return "—".into();
     };
-    if let Some(abs) = raw.strip_prefix('-') {
-        return format!("-${abs}");
-    }
-    let abs = raw.strip_prefix('+').unwrap_or(raw);
+    let (sign, abs) = match raw.strip_prefix('-') {
+        Some(abs) => ('-', abs),
+        None => ('+', raw.strip_prefix('+').unwrap_or(raw)),
+    };
     if abs.parse::<f64>().is_ok_and(|n| n == 0.0) {
         format!("${abs}")
     } else {
-        format!("+${abs}")
+        format!("{sign}${abs}")
     }
 }
 
-/// A percentage with its sign (`+2.5%`); `—` when absent.
+/// A percentage with its sign (`+2.5%`), unsigned when it rounds to zero
+/// (`0.0%`); `—` when absent.
 fn signed_pct(v: Option<f64>) -> String {
-    v.map(|p| format!("{p:+.1}%")).unwrap_or_else(|| "—".into())
+    v.map(|p| {
+        let r = (p * 10.0).round() / 10.0;
+        if r == 0.0 {
+            "0.0%".into()
+        } else {
+            format!("{r:+.1}%")
+        }
+    })
+    .unwrap_or_else(|| "—".into())
 }
 
 async fn movers(ctx: &Ctx, s: &Surface, window: Option<String>) -> Result<()> {
@@ -453,10 +462,7 @@ fn print_mover_rows(label: &str, movers: &[CollectionMover]) {
     }
     println!("  {label}:");
     for m in movers {
-        let pct = m
-            .change_pct
-            .map(|p| format!("{p:+.1}%"))
-            .unwrap_or_else(|| "—".into());
+        let pct = signed_pct(m.change_pct);
         println!(
             "    {:<30} {} → {}  (Δ {} / {}){}",
             crate::output::truncate(&m.card.name, 30),
@@ -768,9 +774,12 @@ mod tests {
         assert_eq!(signed_usd(&Some("3.50".into())), "+$3.50");
         assert_eq!(signed_usd(&Some("-3.50".into())), "-$3.50");
         assert_eq!(signed_usd(&Some("0.00".into())), "$0.00");
+        assert_eq!(signed_usd(&Some("-0.00".into())), "$0.00");
         assert_eq!(signed_usd(&None), "—");
         assert_eq!(signed_pct(Some(2.54)), "+2.5%");
         assert_eq!(signed_pct(Some(-10.0)), "-10.0%");
+        assert_eq!(signed_pct(Some(0.0)), "0.0%");
+        assert_eq!(signed_pct(Some(-0.04)), "0.0%");
         assert_eq!(signed_pct(None), "—");
     }
 }
