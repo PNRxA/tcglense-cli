@@ -353,9 +353,9 @@ async fn login_oauth(ctx: &Ctx, args: &LoginArgs, meta: crate::oauth::Metadata) 
             );
         }
         println!(
-            "This sign-in is listed under Connected apps on your profile, where it can be \
-             revoked. Commands that need a full session (API-key management) need \
-             `tcglense login --session`."
+            "This sign-in is listed under Connected apps on the API & apps page (account \
+             menu → API & apps), where it can be revoked. Commands that need a full \
+             session (API-key management) need `tcglense login --session`."
         );
     }
     note_if_not_default_server(ctx, &base);
@@ -414,7 +414,7 @@ async fn revoke_replaced_oauth(ctx: &Ctx, previous: Option<Auth>) {
     {
         eprintln!(
             "warning: could not revoke the previous OAuth sign-in ({e:#}); remove it under \
-             Connected apps on your profile page if it is still listed"
+             Connected apps on the API & apps page if it is still listed"
         );
     }
 }
